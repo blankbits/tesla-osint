@@ -175,9 +175,10 @@ def test_real_exemplars_loaded_and_labeled() -> None:
     from tesla_osint.verifier import format_exemplar_label, load_exemplars
 
     exemplars = load_exemplars(Path("assets/exemplars"))
-    assert len(exemplars) == 4
+    assert len(exemplars) == 7
     stems = [s for s, _ in exemplars]
-    assert sum(1 for s in stems if s.startswith("cybercab_")) == 3
+    assert sum(1 for s in stems if s.startswith("cybercab_")) == 6
     assert sum(1 for s in stems if s.startswith("neg_")) == 1
     assert "CONFIRMED Tesla Cybercab" in format_exemplar_label("cybercab_01_rear_high_cam565")
+    assert "CONFIRMED Tesla Cybercab" in format_exemplar_label("cybercab_04_night_front_right")
     assert "NOT a Cybercab" in format_exemplar_label("neg_01_warm_suv_cam380")

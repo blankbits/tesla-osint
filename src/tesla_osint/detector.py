@@ -150,12 +150,45 @@ def score_cybercab_heuristic(
     hue, sat, val = _rgb_to_hsv_np(body)
     l_star, a_star, b_star = _rgb_to_approx_lab_ab(body)
 
-    # Metallic gold/champagne HSV mask: warm yellow-gold (28..56 deg), moderate saturation
-    gold_hsv = (hue >= 28.0) & (hue <= 56.0) & (sat >= 0.14) & (sat <= 0.62) & (val >= 0.30) & (val <= 0.94)
-    # Exclude overly saturated yellow/orange (school buses, traffic cones, construction trucks)
-    oversat = (sat > 0.65) & (hue >= 15.0) & (hue <= 60.0)
-    # Lab warm-champagne confirmation: mildly neutral-to-warm a*, clearly positive b*
-    gold_lab = (l_star >= 35.0) & (l_star <= 88.0) & (a_star >= -6.0) & (a_star <= 18.0) & (b_star >= 10.0) & (b_star <= 48.0)
+    # Metallic gold/champagne HSV + Lab masks (relaxed dark-gold floor at night under streetlamps)
+    if is_daytime:
+        gold_hsv = (
+            (hue >= 28.0)
+            & (hue <= 56.0)
+            & (sat >= 0.14)
+            & (sat <= 0.62)
+            & (val >= 0.30)
+            & (val <= 0.94)
+        )
+        gold_lab = (
+            (l_star >= 35.0)
+            & (l_star <= 88.0)
+            & (a_star >= -6.0)
+            & (a_star <= 18.0)
+            & (b_star >= 10.0)
+            & (b_star <= 48.0)
+        )
+        # Exclude overly saturated yellow (school buses, construction vehicles) in daylight only;
+        # keep hue >= 36 so red-orange taillight glow doesn't falsely trigger this penalty.
+        oversat = (sat > 0.70) & (hue >= 36.0) & (hue <= 60.0) & (val > 0.60)
+    else:
+        gold_hsv = (
+            (hue >= 24.0)
+            & (hue <= 60.0)
+            & (sat >= 0.10)
+            & (sat <= 0.68)
+            & (val >= 0.16)
+            & (val <= 0.94)
+        )
+        gold_lab = (
+            (l_star >= 20.0)
+            & (l_star <= 88.0)
+            & (a_star >= -8.0)
+            & (a_star <= 22.0)
+            & (b_star >= 8.0)
+            & (b_star <= 52.0)
+        )
+        oversat = np.zeros_like(gold_hsv, dtype=bool)
 
     gold_frac = float(np.mean(gold_hsv & gold_lab))
     hsv_only_frac = float(np.mean(gold_hsv))
@@ -163,8 +196,8 @@ def score_cybercab_heuristic(
 
     # Mean warm color score normalized smoothly around 25%+ body coverage
     color_score = float(np.clip(gold_frac / 0.35, 0.0, 1.0))
-    # Penalize bright school-bus yellow or construction orange
-    oversat_penalty = float(np.clip(oversat_frac / 0.25, 0.0, 0.45))
+    # Penalize bright school-bus yellow in daylight only
+    oversat_penalty = float(np.clip(oversat_frac / 0.25, 0.0, 0.45)) if is_daytime else 0.0
 
     # Compact passenger-vehicle aspect ratio (typical CCTV car: 0.7..2.3 w/h)
     aspect = w_px / max(1.0, float(h_px))
@@ -181,11 +214,21 @@ def score_cybercab_heuristic(
     row_peak = float(np.percentile(row_mean, 95) - np.median(row_mean)) if row_mean.size > 0 else 0.0
     lightbar_score = float(np.clip(row_peak / 0.35, 0.0, 1.0))
 
+    # Vivid glowing red rear light-bar / side-marker cue for nighttime shots
+    red_mask = ((hue <= 16.0) | (hue >= 344.0)) & (sat >= 0.45) & (val >= 0.55)
+    red_glow_frac = float(np.mean(red_mask))
+    red_glow_score = float(np.clip(red_glow_frac / 0.03, 0.0, 1.0))
+
     if is_daytime:
         score = (0.76 * color_score + 0.14 * aspect_score + 0.10 * lightbar_score) - oversat_penalty
     else:
-        # At night, paint hue is less reliable; elevate light-bar + aspect cues slightly
-        score = (0.45 * color_score + 0.20 * aspect_score + 0.35 * lightbar_score) - (0.5 * oversat_penalty)
+        # At night, combine streetlamp-lit dark gold + light-bar contrast + red rear lightbar glow
+        score = (
+            0.40 * color_score
+            + 0.20 * aspect_score
+            + 0.28 * lightbar_score
+            + 0.12 * red_glow_score
+        )
 
     score = float(np.clip(score, 0.0, 1.0))
     details = {
@@ -194,6 +237,7 @@ def score_cybercab_heuristic(
         "oversat_frac": round(oversat_frac, 4),
         "aspect_ratio": round(aspect, 3),
         "lightbar_score": round(lightbar_score, 4),
+        "red_glow_frac": round(red_glow_frac, 4),
         "mean_luma": round(float(luma_body.mean() * 255.0), 1),
         "is_daytime": is_daytime,
     }

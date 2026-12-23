@@ -30,6 +30,11 @@ Positive visual cues for Tesla Cybercab:
 - Narrow full-width front light bar (may glow RGB during pickup) and full-width rear light bar with split high-mount brake light.
 - NO roof LiDAR dome or sensor rack.
 
+Additional nighttime Austin CCTV cues:
+- Bright blooming full-width white/blue-white front light bar spanning the nose.
+- Vivid glowing horizontal red rear light bar plus a distinct glowing red/amber lower rear quarter side-marker light behind the rear wheel.
+- Metallic gold/champagne body panels and flat solid aero wheel covers remain recognizable under streetlamps.
+
 Common hard negatives to EXCLUDE:
 - Tesla Model Y (Juniper refresh has a light bar but is a taller 4-door SUV with rear glass and side mirrors).
 - Tesla Model 3 (4-door sedan with rear glass and side mirrors).

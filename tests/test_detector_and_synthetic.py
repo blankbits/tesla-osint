@@ -48,6 +48,23 @@ def test_gold_heuristic_separates_champagne_from_other_colors() -> None:
     assert s_gold > s_bus + 0.4
 
 
+def test_nighttime_heuristic_scores_dark_gold_and_red_lightbar_without_oversat_penalty() -> None:
+    night_cybercab = Image.new("RGB", (120, 80), color=(105, 88, 56))
+    for y in range(36, 44):
+        for x in range(18, 102):
+            night_cybercab.putpixel((x, y), (235, 35, 25))
+    dark_neutral = Image.new("RGB", (120, 80), color=(25, 25, 28))
+
+    s_night, d_night = score_cybercab_heuristic(night_cybercab, is_daytime=False)
+    s_dark, _ = score_cybercab_heuristic(dark_neutral, is_daytime=False)
+
+    assert d_night["oversat_frac"] == 0.0
+    assert d_night["red_glow_frac"] > 0.0
+    assert d_night["gold_frac"] > 0.3
+    assert s_night >= 0.45
+    assert s_night > s_dark + 0.25
+
+
 def test_synthetic_composite_and_yolo_labels() -> None:
     bg = Image.new("RGB", (640, 360), color=(110, 110, 115))
     cut = Image.new("RGBA", (100, 60), color=(200, 175, 120, 255))
