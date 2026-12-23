@@ -366,3 +366,43 @@ def upload_bytes_if_configured(
     blob = bucket.blob(object_path)
     blob.upload_from_string(data, content_type=content_type)
     return f"gs://{bucket_name}/{object_path}"
+
+
+def download_file_if_configured(
+    bucket_name: str | None,
+    object_path: str,
+    dest_path: Path,
+) -> bool:
+    """Download an object from GCS to dest_path if bucket_name is set and object exists."""
+    if not bucket_name:
+        return False
+    from google.api_core.exceptions import NotFound
+    from google.cloud import storage  # Lazy optional import
+
+    client = storage.Client()
+    bucket = client.bucket(bucket_name)
+    blob = bucket.blob(object_path)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        blob.download_to_filename(str(dest_path))
+    except NotFound:
+        return False
+    return True
+
+
+def upload_file_if_configured(
+    bucket_name: str | None,
+    object_path: str,
+    src_path: Path,
+    content_type: str = "application/octet-stream",
+) -> str | None:
+    """Upload a local file to GCS if bucket_name is set; otherwise return None."""
+    if not bucket_name or not src_path.exists():
+        return None
+    from google.cloud import storage  # Lazy optional import
+
+    client = storage.Client()
+    bucket = client.bucket(bucket_name)
+    blob = bucket.blob(object_path)
+    blob.upload_from_filename(str(src_path), content_type=content_type)
+    return f"gs://{bucket_name}/{object_path}"

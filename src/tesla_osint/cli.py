@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -17,7 +19,11 @@ from tesla_osint.detector import process_unprocessed_frames
 from tesla_osint.embeddings import train_embedding_classifier
 from tesla_osint.poller import poll_once
 from tesla_osint.review import generate_review_html
-from tesla_osint.storage import StateStore
+from tesla_osint.storage import (
+    StateStore,
+    download_file_if_configured,
+    upload_file_if_configured,
+)
 from tesla_osint.synthetic import generate_synthetic_dataset
 from tesla_osint.verifier import run_verification_batch
 
@@ -239,6 +245,88 @@ def review_cmd(
             store, out_path, cameras=cameras, limit=limit, min_heuristic=min_heuristic
         )
     console.print(f"[green]Wrote {count} candidates to {out_path}[/green]")
+
+
+@app.command("run-cycle")
+def run_cycle_cmd(
+    geofence: str | None = typer.Option(
+        "downtown_core",
+        "--geofence",
+        help=f"Geofence preset ({', '.join(sorted(GEOFENCES))}).",
+    ),
+    max_cameras: int | None = typer.Option(
+        100, "--max-cameras", help="Limit to N cameras closest to downtown."
+    ),
+    detect: bool = typer.Option(
+        True, "--detect/--no-detect", help="Run Stage-1 YOLO cropper after polling."
+    ),
+    min_heuristic: float = typer.Option(0.0, "--min-heuristic", min=0.0, max=1.0),
+) -> None:
+    """Stateless single-cycle runner for Cloud Run Jobs (syncs state/catalog with GCS)."""
+    settings = Settings()
+    settings.ensure_dirs()
+    cycle_ts = int(time.time())
+    dt = datetime.fromtimestamp(cycle_ts, tz=UTC)
+
+    # Pull prior state from GCS if configured
+    download_file_if_configured(settings.gcs_bucket, "state/state.db", settings.db_path)
+    download_file_if_configured(settings.gcs_bucket, "state/catalog.json", settings.catalog_path)
+
+    cameras = _load_or_sync_catalog(settings)
+    selected = filter_cameras(cameras, geofence=geofence, limit=max_cameras)
+    if not selected:
+        console.print("[yellow]No cameras matched the filter.[/yellow]")
+        raise typer.Exit(code=1)
+
+    with StateStore(settings.db_path) as store:
+        poll_stats = asyncio.run(poll_once(selected, settings, store))
+        detect_summary: dict[str, int] = {}
+        if detect and not poll_stats.circuit_breaker_tripped:
+            detect_summary = process_unprocessed_frames(
+                settings,
+                store,
+                max_frames=max(1, len(selected)),
+                min_heuristic_to_save=min_heuristic,
+            )
+        top = store.get_top_candidates(limit=5)
+        known_placeholders = store.count_placeholders()
+
+    manifest = {
+        "cycle_ts": cycle_ts,
+        "timestamp_utc": dt.isoformat(),
+        "geofence": geofence,
+        "max_cameras": max_cameras,
+        "poll": poll_stats.__dict__,
+        "known_placeholders": known_placeholders,
+        "detect": detect_summary,
+        "top_candidates": [
+            {
+                "candidate_id": r["candidate_id"],
+                "camera_id": r["camera_id"],
+                "heuristic_score": r["heuristic_score"],
+                "yolo_conf": r["yolo_conf"],
+            }
+            for r in top
+        ],
+    }
+    manifests_dir = settings.data_dir / "manifests"
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = manifests_dir / f"cycle_{cycle_ts}.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    # Push updated state, catalog, and cycle manifest back to GCS
+    manifest_obj = f"manifests/{dt.year:04d}/{dt.month:02d}/{dt.day:02d}/cycle_{cycle_ts}.json"
+    upload_file_if_configured(
+        settings.gcs_bucket, manifest_obj, manifest_path, content_type="application/json"
+    )
+    upload_file_if_configured(
+        settings.gcs_bucket, "state/state.db", settings.db_path, content_type="application/x-sqlite3"
+    )
+    upload_file_if_configured(
+        settings.gcs_bucket, "state/catalog.json", settings.catalog_path, content_type="application/json"
+    )
+
+    console.print_json(data=manifest)
 
 
 if __name__ == "__main__":

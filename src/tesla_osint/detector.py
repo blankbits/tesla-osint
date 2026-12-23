@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from tesla_osint.config import Settings
-from tesla_osint.storage import StateStore
+from tesla_osint.storage import StateStore, upload_file_if_configured
 
 # COCO class IDs used by stock YOLO11 weights
 COCO_CAR_ID = 2
@@ -363,6 +363,19 @@ def process_unprocessed_frames(
             label = f"cam {row['camera_id']} | h={score:.2f}"
             ctx_img = make_som_context(img, (box.x1, box.y1, box.x2, box.y2), label=label)
             ctx_img.save(ctx_path, format="JPEG", quality=85)
+
+            upload_file_if_configured(
+                settings.gcs_bucket,
+                f"crops/{cand_id}.jpg",
+                crop_path,
+                content_type="image/jpeg",
+            )
+            upload_file_if_configured(
+                settings.gcs_bucket,
+                f"context/{cand_id}.jpg",
+                ctx_path,
+                content_type="image/jpeg",
+            )
 
             store.insert_candidate(
                 candidate_id=cand_id,

@@ -51,7 +51,7 @@ class Settings(BaseSettings):
     data_dir: Path = Path("data")
     gcs_bucket: str | None = None
     gcp_project: str = "tesla-osint"
-    gcp_region: str = "us-central1"
+    gcp_region: str = "us-east1"
 
     # Detection & heuristic defaults
     yolo_weights: str = "yolo11n.pt"

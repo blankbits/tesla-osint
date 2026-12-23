@@ -74,13 +74,17 @@ uv pip install --python .venv/bin/python -e ".[detect,gcp,vlm,dev]"
 .venv/bin/pytest -v
 ```
 
-## GCP Cloud Run Job Deployment (Project: `tesla-osint`)
+## GCP Cloud Run Job Deployment (Project: `tesla-osint`, Region: `us-east1`)
 
-Build and deploy as a scheduled Cloud Run Job (every 5 minutes via Cloud Scheduler) once required APIs are enabled (`run.googleapis.com`, `cloudscheduler.googleapis.com`, `cloudbuild.googleapis.com`, `artifactregistry.googleapis.com`, `aiplatform.googleapis.com`):
+The container image defaults to `tesla-osint run-cycle --geofence downtown_core --max-cameras 100`, pulling/pushing `state/state.db` and `state/catalog.json` to GCS (`gs://tesla-osint-cctv-us-east1`) so each scheduled 5-minute Cloud Run Job execution is stateless and retains `crops/`, `context/`, and `manifests/` while expiring `raw/` frames after 30 days.
 
 ```bash
 gcloud config set project tesla-osint
-gcloud builds submit --tag us-central1-docker.pkg.dev/tesla-osint/tesla-osint/pipeline:latest .
+gcloud builds submit \
+  --region=us-east1 \
+  --default-buckets-behavior=regional-user-owned-bucket \
+  --tag=us-east1-docker.pkg.dev/tesla-osint/tesla-osint/pipeline:latest \
+  --project=tesla-osint --billing-project=tesla-osint --quiet .
 ```
 
-Configure via environment variables with the `TESLA_OSINT_` prefix (e.g., `TESLA_OSINT_GCS_BUCKET`, `TESLA_OSINT_MAX_REQUESTS_PER_5MIN=750`, `TESLA_OSINT_MAX_RPS=2.0`).
+Configure via environment variables with the `TESLA_OSINT_` prefix (e.g., `TESLA_OSINT_GCS_BUCKET=tesla-osint-cctv-us-east1`, `TESLA_OSINT_GCP_REGION=us-east1`, `TESLA_OSINT_MAX_REQUESTS_PER_5MIN=750`, `TESLA_OSINT_MAX_RPS=2.0`).

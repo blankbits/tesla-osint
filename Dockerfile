@@ -27,13 +27,16 @@ COPY pyproject.toml README.md ./
 COPY src/ ./src/
 COPY scripts/ ./scripts/
 
-RUN pip install ".[detect,gcp,vlm]"
+RUN pip install ".[detect,gcp,vlm]" && \
+    mkdir -p /app/models && \
+    python -c "from ultralytics import YOLO; YOLO('/app/models/yolo11n.pt')"
 
 FROM python:3.12-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PATH="/opt/venv/bin:$PATH"
+    PATH="/opt/venv/bin:$PATH" \
+    TESLA_OSINT_YOLO_WEIGHTS=/app/models/yolo11n.pt
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 \
@@ -44,6 +47,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /opt/venv /opt/venv
+COPY --from=builder /app/models /app/models
 
 WORKDIR /app
 COPY README.md ./
@@ -56,4 +60,4 @@ RUN useradd --create-home --shell /bin/bash appuser && \
 USER appuser
 
 ENTRYPOINT ["tesla-osint"]
-CMD ["--help"]
+CMD ["run-cycle", "--geofence", "downtown_core", "--max-cameras", "100"]
