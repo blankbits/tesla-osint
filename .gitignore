@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+
+# Data, state, and generated artifacts
+data/
+assets/renders/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+
+# Model weights & caches
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.bin
+*.joblib
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Test & lint caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/

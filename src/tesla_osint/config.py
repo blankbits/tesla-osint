@@ -1,0 +1,104 @@
+"""Configuration and hard rate-limit safety bounds for tesla-osint."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Bounding boxes as (min_lat, min_lon, max_lat, max_lon)
+GEOFENCES: dict[str, tuple[float, float, float, float]] = {
+    "downtown_core": (30.245, -97.775, 30.295, -97.715),
+    "central_austin": (30.210, -97.810, 30.360, -97.680),
+    "austin_metro": (30.120, -97.920, 30.520, -97.580),
+}
+
+# Approximate downtown Austin reference (Congress Ave & 6th St) for priority sorting
+DOWNTOWN_CENTER: tuple[float, float] = (30.2672, -97.7431)
+
+
+class Settings(BaseSettings):
+    """Runtime settings with hard safety limits protecting upstream public endpoints."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="TESLA_OSINT_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    catalog_url: str = "https://data.austintexas.gov/resource/b4k4-adkb.json"
+    image_url_template: str = "https://cctv.austinmobility.io/image/{camera_id}.jpg"
+    user_agent: str = (
+        "tesla-osint/0.1 (+https://github.com/blankbits/tesla-osint; "
+        "City of Austin Open Data research)"
+    )
+
+    # Hard safety bounds strictly below City of Austin's 1,000 req / 5 min cap
+    max_requests_per_5min: int = Field(default=750, ge=1, le=900)
+    max_rps: float = Field(default=2.0, gt=0.0, le=3.0)
+    jitter_ms_min: int = Field(default=50, ge=0, le=2000)
+    jitter_ms_max: int = Field(default=150, ge=0, le=5000)
+    max_concurrency: int = Field(default=4, ge=1, le=8)
+    request_timeout_sec: float = Field(default=15.0, gt=0.0, le=60.0)
+    respect_expires_header: bool = True
+    circuit_breaker_429_pause_sec: int = Field(default=300, ge=30, le=3600)
+    circuit_breaker_5xx_threshold: int = Field(default=5, ge=2, le=50)
+    catalog_max_age_hours: float = Field(default=24.0, gt=0.0)
+
+    # Storage & GCP
+    data_dir: Path = Path("data")
+    gcs_bucket: str | None = None
+    gcp_project: str = "tesla-osint"
+    gcp_region: str = "us-central1"
+
+    # Detection & heuristic defaults
+    yolo_weights: str = "yolo11n.pt"
+    yolo_imgsz: int = Field(default=1280, ge=320, le=2560)
+    yolo_conf: float = Field(default=0.25, gt=0.0, le=1.0)
+    crop_pad_ratio: float = Field(default=0.25, ge=0.0, le=1.0)
+    min_crop_dim: int = Field(default=32, ge=8, le=512)
+    daytime_luma_threshold: float = Field(default=65.0, ge=0.0, le=255.0)
+
+    # VLM defaults
+    gemini_screen_model: str = "gemini-2.5-flash-lite"
+    gemini_escalate_model: str = "gemini-2.5-flash"
+    anthropic_screen_model: str = "claude-haiku-4-5"
+    anthropic_escalate_model: str = "claude-sonnet-4-5"
+
+    @model_validator(mode="after")
+    def _validate_jitter(self) -> Settings:
+        if self.jitter_ms_max < self.jitter_ms_min:
+            raise ValueError("jitter_ms_max must be >= jitter_ms_min")
+        return self
+
+    @property
+    def catalog_path(self) -> Path:
+        return self.data_dir / "catalog.json"
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "state.db"
+
+    @property
+    def raw_dir(self) -> Path:
+        return self.data_dir / "raw"
+
+    @property
+    def crops_dir(self) -> Path:
+        return self.data_dir / "crops"
+
+    @property
+    def context_dir(self) -> Path:
+        return self.data_dir / "context"
+
+    @property
+    def review_path(self) -> Path:
+        return self.data_dir / "review.html"
+
+    def ensure_dirs(self) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.raw_dir.mkdir(parents=True, exist_ok=True)
+        self.crops_dir.mkdir(parents=True, exist_ok=True)
+        self.context_dir.mkdir(parents=True, exist_ok=True)

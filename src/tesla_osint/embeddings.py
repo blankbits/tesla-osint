@@ -1,0 +1,193 @@
+"""Stage-2 vision embedding classifier (SigLIP2 / DINOv2) with camera-grouped splits."""
+
+from __future__ import annotations
+
+import random
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+
+@dataclass(slots=True)
+class EvaluationMetrics:
+    precision: float
+    recall: float
+    pr_auc: float
+    false_positives: int
+    total_samples: int
+    fp_per_10k: float
+    threshold: float
+
+
+def build_camera_grouped_splits(
+    records: Sequence[dict[str, Any]],
+    *,
+    val_frac: float = 0.15,
+    test_frac: float = 0.15,
+    seed: int = 42,
+    camera_key: str = "camera_id",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Partition records strictly by camera_id so zero intersections leak across splits."""
+    if val_frac < 0 or test_frac < 0 or (val_frac + test_frac) >= 1.0:
+        raise ValueError("val_frac and test_frac must be >= 0 and sum to < 1.0")
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        cam_id = str(rec[camera_key])
+        grouped.setdefault(cam_id, []).append(rec)
+
+    cam_ids = sorted(grouped.keys())
+    rng = random.Random(seed)
+    rng.shuffle(cam_ids)
+
+    n = len(cam_ids)
+    n_test = max(1, int(round(n * test_frac))) if (n >= 3 and test_frac > 0) else 0
+    n_val = max(1, int(round(n * val_frac))) if (n >= 3 and val_frac > 0) else 0
+    while n_test + n_val >= n and n_val > 0:
+        n_val -= 1
+
+    test_cams = set(cam_ids[:n_test])
+    val_cams = set(cam_ids[n_test : n_test + n_val])
+    train_cams = set(cam_ids[n_test + n_val :])
+
+    train = [r for c in sorted(train_cams) for r in grouped[c]]
+    val = [r for c in sorted(val_cams) for r in grouped[c]]
+    test = [r for c in sorted(test_cams) for r in grouped[c]]
+    return train, val, test
+
+
+def compute_metrics(
+    y_true: Sequence[int],
+    y_scores: Sequence[float],
+    threshold: float = 0.5,
+) -> EvaluationMetrics:
+    """Compute Precision, Recall, PR-AUC, and False Positives per 10,000 samples."""
+    from sklearn.metrics import average_precision_score, precision_score, recall_score
+
+    yt = np.asarray(y_true, dtype=np.int32)
+    ys = np.asarray(y_scores, dtype=np.float32)
+    preds = (ys >= threshold).astype(np.int32)
+
+    fp = int(np.sum((preds == 1) & (yt == 0)))
+    total = int(yt.size)
+    fp_per_10k = (fp / total * 10_000.0) if total > 0 else 0.0
+    prec = float(precision_score(yt, preds, zero_division=0))
+    rec = float(recall_score(yt, preds, zero_division=0))
+    pr_auc = float(average_precision_score(yt, ys)) if (yt.min() != yt.max()) else 0.0
+
+    return EvaluationMetrics(
+        precision=round(prec, 4),
+        recall=round(rec, 4),
+        pr_auc=round(pr_auc, 4),
+        false_positives=fp,
+        total_samples=total,
+        fp_per_10k=round(fp_per_10k, 2),
+        threshold=threshold,
+    )
+
+
+class EmbeddingBackbone:
+    """Lazy-loaded frozen vision encoder (DINOv2 or SigLIP2 via transformers)."""
+
+    def __init__(self, model_name: str = "google/siglip2-base-patch16-224") -> None:
+        self.model_name = model_name
+        self._processor: Any = None
+        self._model: Any = None
+        self._device: str = "cpu"
+
+    def _load(self) -> None:
+        if self._model is not None:
+            return
+        import torch
+        from transformers import AutoImageProcessor, AutoModel
+
+        self._device = "cuda" if torch.cuda.is_available() else "cpu"
+        self._processor = AutoImageProcessor.from_pretrained(self.model_name)
+        self._model = AutoModel.from_pretrained(self.model_name).to(self._device)
+        self._model.eval()
+
+    def encode_paths(self, paths: Sequence[Path], batch_size: int = 16) -> np.ndarray:
+        """Compute L2-normalized image embeddings for a sequence of crop paths."""
+        import torch
+
+        self._load()
+        assert self._processor is not None and self._model is not None
+        feats: list[np.ndarray] = []
+
+        for i in range(0, len(paths), batch_size):
+            batch_imgs = [Image.open(p).convert("RGB") for p in paths[i : i + batch_size]]
+            inputs = self._processor(images=batch_imgs, return_tensors="pt").to(self._device)
+            with torch.no_grad():
+                if hasattr(self._model, "get_image_features"):
+                    emb = self._model.get_image_features(**inputs)
+                else:
+                    outputs = self._model(**inputs)
+                    emb = outputs.last_hidden_state[:, 0, :]
+                emb = emb / emb.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+                feats.append(emb.cpu().numpy().astype(np.float32))
+            for im in batch_imgs:
+                im.close()
+
+        return np.vstack(feats) if feats else np.empty((0, 0), dtype=np.float32)
+
+
+def train_embedding_classifier(
+    records: Sequence[dict[str, Any]],
+    output_path: Path,
+    *,
+    backbone_name: str = "google/siglip2-base-patch16-224",
+    positive_label: str = "tesla_cybercab",
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Train a balanced, Platt-calibrated LogisticRegression head on frozen embeddings."""
+    import joblib
+    from sklearn.calibration import CalibratedClassifierCV
+    from sklearn.linear_model import LogisticRegression
+
+    train_recs, val_recs, test_recs = build_camera_grouped_splits(records, seed=seed)
+    backbone = EmbeddingBackbone(model_name=backbone_name)
+
+    def _xy(subset: Sequence[dict[str, Any]]) -> tuple[np.ndarray, np.ndarray]:
+        paths = [Path(r["crop_path"]) for r in subset]
+        y = np.asarray(
+            [1 if r["human_label"] == positive_label else 0 for r in subset],
+            dtype=np.int32,
+        )
+        x = backbone.encode_paths(paths)
+        return x, y
+
+    x_train, y_train = _xy(train_recs)
+    base_clf = LogisticRegression(
+        class_weight="balanced",
+        max_iter=1000,
+        random_state=seed,
+    )
+    if len(np.unique(y_train)) >= 2 and np.bincount(y_train).min() >= 3:
+        clf: Any = CalibratedClassifierCV(base_clf, method="sigmoid", cv=3)
+    else:
+        clf = base_clf
+    clf.fit(x_train, y_train)
+
+    metrics_out: dict[str, Any] = {
+        "backbone": backbone_name,
+        "train_size": len(train_recs),
+        "val_size": len(val_recs),
+        "test_size": len(test_recs),
+    }
+
+    if val_recs:
+        x_val, y_val = _xy(val_recs)
+        val_probs = clf.predict_proba(x_val)[:, 1]
+        metrics_out["val"] = compute_metrics(y_val.tolist(), val_probs.tolist()).__dict__
+    if test_recs:
+        x_test, y_test = _xy(test_recs)
+        test_probs = clf.predict_proba(x_test)[:, 1]
+        metrics_out["test"] = compute_metrics(y_test.tolist(), test_probs.tolist()).__dict__
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump({"backbone": backbone_name, "classifier": clf, "metrics": metrics_out}, output_path)
+    return metrics_out
