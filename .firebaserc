@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "tesla-osint",
+    "production": "tesla-osint"
+  }
+}

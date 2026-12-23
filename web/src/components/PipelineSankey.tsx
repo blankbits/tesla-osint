@@ -1,0 +1,627 @@
+import { useMemo, useState } from 'react';
+import type { PipelineFlowSummary } from '../types/osint';
+import { formatNumber, formatPct } from '../utils/format';
+
+export type SankeyFilterValue =
+  | 'all'
+  | 'verified'
+  | 'confirmed_cybercab'
+  | 'possible_needs_review'
+  | 'unidentifiable'
+  | 'not_cybercab'
+  | 'queued'
+  | 'below_gate';
+
+interface PipelineSankeyProps {
+  flow: PipelineFlowSummary | undefined;
+  detShort: string;
+  vlmShort: string;
+  activeFilter: string;
+  onSelectFilter: (filter: SankeyFilterValue) => void;
+}
+
+interface NodeGeom {
+  id: string;
+  col: number;
+  x: number;
+  y: number;
+  h: number;
+  label: string;
+  sublabel: string;
+  count: number;
+  pctText: string;
+  color: string;
+  filterKey?: SankeyFilterValue;
+  labelSide: 'left' | 'right' | 'top';
+}
+
+interface LinkGeom {
+  id: string;
+  sourceId: string;
+  targetId: string;
+  x1: number;
+  y1: number;
+  h1: number;
+  x2: number;
+  y2: number;
+  h2: number;
+  color: string;
+  label: string;
+  count: number;
+  pctOfParent: string;
+  filterKey?: SankeyFilterValue;
+}
+
+const W = 1120;
+const H = 344;
+const BAR_W = 14;
+const TOP_PAD = 76;
+const BOT_PAD = 24;
+const USABLE_H = H - TOP_PAD - BOT_PAD;
+
+function allocateHeights(
+  values: number[],
+  totalHeight: number,
+  gap: number,
+  minH: number
+): { y: number[]; h: number[] } {
+  const n = values.length;
+  const avail = Math.max(20, totalHeight - gap * Math.max(0, n - 1));
+  const weights = values.map((v) => (v > 0 ? Math.pow(v, 0.42) : 0));
+  const sumW = weights.reduce((a, b) => a + b, 0) || 1;
+  const rawH = weights.map((w) => (w > 0 ? Math.max(minH, (w / sumW) * avail) : minH * 0.6));
+  const sumRaw = rawH.reduce((a, b) => a + b, 0) || 1;
+  const scale = sumRaw > avail ? avail / sumRaw : 1;
+  const h = rawH.map((rh) => Math.max(8, rh * scale));
+  const used = h.reduce((a, b) => a + b, 0) + gap * Math.max(0, n - 1);
+  let curY = TOP_PAD + (totalHeight - used) / 2;
+  const y: number[] = [];
+  for (let i = 0; i < n; i += 1) {
+    y.push(curY);
+    curY += h[i] + gap;
+  }
+  return { y, h };
+}
+
+function makeRibbonPath(l: LinkGeom): string {
+  const mx = (l.x1 + l.x2) / 2;
+  return [
+    `M ${l.x1.toFixed(1)} ${l.y1.toFixed(1)}`,
+    `C ${mx.toFixed(1)} ${l.y1.toFixed(1)}, ${mx.toFixed(1)} ${l.y2.toFixed(1)}, ${l.x2.toFixed(1)} ${l.y2.toFixed(1)}`,
+    `L ${l.x2.toFixed(1)} ${(l.y2 + l.h2).toFixed(1)}`,
+    `C ${mx.toFixed(1)} ${(l.y2 + l.h2).toFixed(1)}, ${mx.toFixed(1)} ${(l.y1 + l.h1).toFixed(1)}, ${l.x1.toFixed(1)} ${(l.y1 + l.h1).toFixed(1)}`,
+    'Z',
+  ].join(' ');
+}
+
+export function PipelineSankey({
+  flow,
+  detShort,
+  vlmShort,
+  activeFilter,
+  onSelectFilter,
+}: PipelineSankeyProps) {
+  const [hovered, setHovered] = useState<string | null>(null);
+
+  const geom = useMemo(() => {
+    if (!flow) return null;
+
+    const totalVeh = Math.max(1, flow.vehiclesDetected);
+    const totalCrops = Math.max(1, flow.candidatesSaved);
+    const totalScreened = Math.max(1, flow.vlmScreened);
+
+    // X coordinates for the 4 column bars
+    const colX = [170, 386, 612, 874];
+
+    // Col 1: Vehicles Detected
+    const n1H = Math.min(200, USABLE_H - 20);
+    const n1Y = TOP_PAD + (USABLE_H - n1H) / 2;
+    const nVeh: NodeGeom = {
+      id: 'vehicles',
+      col: 0,
+      x: colX[0],
+      y: n1Y,
+      h: n1H,
+      label: 'Vehicles Detected',
+      sublabel: `${formatNumber(flow.framesPolled)} frames`,
+      count: flow.vehiclesDetected,
+      pctText: '100%',
+      color: '#38bdf8',
+      labelSide: 'left',
+    };
+
+    // Col 2: Crops Saved vs Dropped <0.18
+    const c2Vals = [flow.candidatesSaved, flow.stage1FilteredOut];
+    const c2 = allocateHeights(c2Vals, USABLE_H - 16, 26, 36);
+    const nCrops: NodeGeom = {
+      id: 'crops',
+      col: 1,
+      x: colX[1],
+      y: c2.y[0],
+      h: c2.h[0],
+      label: 'Crops Saved',
+      sublabel: 'HSV ≥ 0.18',
+      count: flow.candidatesSaved,
+      pctText: formatPct(flow.candidatesSaved / totalVeh, 1),
+      color: '#38bdf8',
+      filterKey: 'all',
+      labelSide: 'top',
+    };
+    const nDrop: NodeGeom = {
+      id: 'dropped',
+      col: 1,
+      x: colX[1],
+      y: c2.y[1],
+      h: c2.h[1],
+      label: 'Filtered Out',
+      sublabel: '< 0.18 HSV',
+      count: flow.stage1FilteredOut,
+      pctText: formatPct(flow.stage1FilteredOut / totalVeh, 1),
+      color: '#475569',
+      labelSide: 'right',
+    };
+
+    // Col 3: Screened, Queued >=0.28, Below Gate <0.28
+    const c3Vals = [flow.vlmScreened, flow.queuedForVlm, flow.belowVlmGate];
+    const c3 = allocateHeights(c3Vals, USABLE_H - 8, 22, 26);
+    const nScreen: NodeGeom = {
+      id: 'screened',
+      col: 2,
+      x: colX[2],
+      y: c3.y[0],
+      h: c3.h[0],
+      label: `${vlmShort} Screened`,
+      sublabel: 'dual-image VLM',
+      count: flow.vlmScreened,
+      pctText: formatPct(flow.vlmScreened / totalCrops, 1),
+      color: '#60a5fa',
+      filterKey: 'verified',
+      labelSide: 'top',
+    };
+    const nQueued: NodeGeom = {
+      id: 'queued',
+      col: 2,
+      x: colX[2],
+      y: c3.y[1],
+      h: c3.h[1],
+      label: 'Queued ≥ 0.28',
+      sublabel: 'awaiting VLM',
+      count: flow.queuedForVlm,
+      pctText: formatPct(flow.queuedForVlm / totalCrops, 1),
+      color: '#94a3b8',
+      filterKey: 'queued',
+      labelSide: 'right',
+    };
+    const nBelow: NodeGeom = {
+      id: 'below_gate',
+      col: 2,
+      x: colX[2],
+      y: c3.y[2],
+      h: c3.h[2],
+      label: 'Below Gate < 0.28',
+      sublabel: 'low score',
+      count: flow.belowVlmGate,
+      pctText: formatPct(flow.belowVlmGate / totalCrops, 1),
+      color: '#475569',
+      filterKey: 'below_gate',
+      labelSide: 'right',
+    };
+
+    // Col 4: Outcomes (Confirmed / True Positives, Human Review, Unidentifiable, Rejected)
+    const c4Vals = [
+      flow.confirmedCybercab,
+      flow.needsHumanReview,
+      flow.unidentifiable,
+      flow.rejectedNotCybercab,
+    ];
+    const c4 = allocateHeights(c4Vals, USABLE_H, 16, 26);
+
+    const nConfirmed: NodeGeom = {
+      id: 'confirmed',
+      col: 3,
+      x: colX[3],
+      y: c4.y[0],
+      h: c4.h[0],
+      label: 'True Positives',
+      sublabel:
+        flow.humanAudit.confirmedAndHumanPos > 0
+          ? `${flow.humanAudit.confirmedAndHumanPos} human-verified`
+          : 'confirmed cybercab',
+      count: flow.confirmedCybercab,
+      pctText: formatPct(flow.confirmedCybercab / totalScreened, 1),
+      color: '#10b981',
+      filterKey: 'confirmed_cybercab',
+      labelSide: 'right',
+    };
+    const nReview: NodeGeom = {
+      id: 'review',
+      col: 3,
+      x: colX[3],
+      y: c4.y[1],
+      h: c4.h[1],
+      label: 'Human Review',
+      sublabel: 'model uncertain',
+      count: flow.needsHumanReview,
+      pctText: formatPct(flow.needsHumanReview / totalScreened, 1),
+      color: '#f59e0b',
+      filterKey: 'possible_needs_review',
+      labelSide: 'right',
+    };
+    const nUnident: NodeGeom = {
+      id: 'unident',
+      col: 3,
+      x: colX[3],
+      y: c4.y[2],
+      h: c4.h[2],
+      label: 'Unidentifiable',
+      sublabel: 'blur / occlusion',
+      count: flow.unidentifiable,
+      pctText: formatPct(flow.unidentifiable / totalScreened, 1),
+      color: '#818cf8',
+      filterKey: 'unidentifiable',
+      labelSide: 'right',
+    };
+    const nReject: NodeGeom = {
+      id: 'rejected',
+      col: 3,
+      x: colX[3],
+      y: c4.y[3],
+      h: c4.h[3],
+      label: 'Rejected',
+      sublabel:
+        flow.humanAudit.humanHardNegatives > 0
+          ? `${flow.humanAudit.humanHardNegatives} hard neg · ${flow.humanAudit.humanWaymo} waymo`
+          : 'not cybercab',
+      count: flow.rejectedNotCybercab,
+      pctText: formatPct(flow.rejectedNotCybercab / totalScreened, 1),
+      color: '#ef4444',
+      filterKey: 'not_cybercab',
+      labelSide: 'right',
+    };
+
+    const nodes = [
+      nVeh,
+      nCrops,
+      nDrop,
+      nScreen,
+      nQueued,
+      nBelow,
+      nConfirmed,
+      nReview,
+      nUnident,
+      nReject,
+    ];
+
+    // Helper to slice source node proportionally to target heights
+    const sliceSource = (src: NodeGeom, targets: NodeGeom[]): { y: number; h: number }[] => {
+      const sumTargetH = targets.reduce((a, t) => a + t.h, 0) || 1;
+      let cursor = src.y;
+      return targets.map((t) => {
+        const sh = (t.h / sumTargetH) * src.h;
+        const out = { y: cursor, h: sh };
+        cursor += sh;
+        return out;
+      });
+    };
+
+    const links: LinkGeom[] = [];
+
+    // Col 1 -> Col 2
+    const s1Slices = sliceSource(nVeh, [nCrops, nDrop]);
+    [nCrops, nDrop].forEach((t, i) => {
+      links.push({
+        id: `veh-${t.id}`,
+        sourceId: nVeh.id,
+        targetId: t.id,
+        x1: nVeh.x + BAR_W,
+        y1: s1Slices[i].y,
+        h1: s1Slices[i].h,
+        x2: t.x,
+        y2: t.y,
+        h2: t.h,
+        color: t.color,
+        label: `${nVeh.label} → ${t.label}`,
+        count: t.count,
+        pctOfParent: t.pctText,
+        filterKey: t.filterKey,
+      });
+    });
+
+    // Col 2 (Crops) -> Col 3
+    const s2Slices = sliceSource(nCrops, [nScreen, nQueued, nBelow]);
+    [nScreen, nQueued, nBelow].forEach((t, i) => {
+      links.push({
+        id: `crops-${t.id}`,
+        sourceId: nCrops.id,
+        targetId: t.id,
+        x1: nCrops.x + BAR_W,
+        y1: s2Slices[i].y,
+        h1: s2Slices[i].h,
+        x2: t.x,
+        y2: t.y,
+        h2: t.h,
+        color: t.color,
+        label: `${nCrops.label} → ${t.label}`,
+        count: t.count,
+        pctOfParent: t.pctText,
+        filterKey: t.filterKey,
+      });
+    });
+
+    // Col 3 (Screened) -> Col 4
+    const s3Slices = sliceSource(nScreen, [nConfirmed, nReview, nUnident, nReject]);
+    [nConfirmed, nReview, nUnident, nReject].forEach((t, i) => {
+      links.push({
+        id: `screen-${t.id}`,
+        sourceId: nScreen.id,
+        targetId: t.id,
+        x1: nScreen.x + BAR_W,
+        y1: s3Slices[i].y,
+        h1: s3Slices[i].h,
+        x2: t.x,
+        y2: t.y,
+        h2: t.h,
+        color: t.color,
+        label: `${nScreen.label} → ${t.label}`,
+        count: t.count,
+        pctOfParent: t.pctText,
+        filterKey: t.filterKey,
+      });
+    });
+
+    const stageHeaders = [
+      { x: colX[0] + BAR_W / 2, title: `STAGE 1 · ${detShort}`, sub: 'vehicle detection' },
+      { x: colX[1] + BAR_W / 2, title: 'HSV/Lab FILTER', sub: 'gold/lightbar gate' },
+      { x: colX[2] + BAR_W / 2, title: `STAGE 3 · ${vlmShort}`, sub: 'queue & screening' },
+      { x: colX[3] + BAR_W / 2, title: 'OUTCOMES', sub: 'verdicts & review' },
+    ];
+
+    return { nodes, links, stageHeaders };
+  }, [flow, detShort, vlmShort]);
+
+  const hoveredLink = geom?.links.find((l) => l.id === hovered) ?? null;
+  const hoveredNode = geom?.nodes.find((n) => n.id === hovered) ?? null;
+
+  return (
+    <div className="panel sankey-panel">
+      <div className="sankey-header">
+        <div className="sankey-title-group">
+          <span className="sankey-title">Data Pipeline Flow</span>
+          <span className="sankey-hint mono">
+            {hoveredLink
+              ? `${hoveredLink.label}: ${formatNumber(hoveredLink.count)} (${hoveredLink.pctOfParent})`
+              : hoveredNode
+                ? `${hoveredNode.label}: ${formatNumber(hoveredNode.count)} (${hoveredNode.pctText})`
+                : 'Click any outcome or queue node to filter images below'}
+          </span>
+        </div>
+
+        <div className="sankey-meta">
+          {flow && flow.humanAudit.humanTruePositives + flow.humanAudit.humanHardNegatives > 0 && (
+            <span className="human-audit-pill mono">
+              Human labels: {flow.humanAudit.humanTruePositives} pos · {flow.humanAudit.humanHardNegatives} neg
+              {flow.humanAudit.humanWaymo > 0 ? ` · ${flow.humanAudit.humanWaymo} waymo` : ''}
+            </span>
+          )}
+          <span className="sankey-scale-note mono">balanced scale · exact counts</span>
+          {activeFilter !== 'all' && (
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => onSelectFilter('all')}
+            >
+              Show all
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="sankey-scroll">
+        {!geom ? (
+          <div className="empty-state">Loading pipeline flow…</div>
+        ) : (
+          <svg
+            className="sankey-svg"
+            viewBox={`0 0 ${W} ${H}`}
+            preserveAspectRatio="xMidYMid meet"
+            role="img"
+            aria-label="Sankey diagram of vehicle detections, crop filtering, VLM screening, confirmed Cybercabs, human review, unidentifiable, and rejected candidates"
+          >
+            {/* Column headers */}
+            {geom.stageHeaders.map((sh) => (
+              <g key={sh.title}>
+                <text
+                  x={sh.x}
+                  y={16}
+                  textAnchor="middle"
+                  fill="#91a4be"
+                  fontSize="10"
+                  fontWeight="700"
+                  fontFamily="JetBrains Mono, ui-monospace, monospace"
+                >
+                  {sh.title}
+                </text>
+                <text
+                  x={sh.x}
+                  y={28}
+                  textAnchor="middle"
+                  fill="#5d708a"
+                  fontSize="9"
+                  fontFamily="Inter, system-ui, sans-serif"
+                >
+                  {sh.sub}
+                </text>
+              </g>
+            ))}
+
+            {/* Ribbons */}
+            <g>
+              {geom.links.map((link) => {
+                const isSelected = Boolean(link.filterKey && activeFilter === link.filterKey);
+                const isHovered =
+                  hovered === link.id ||
+                  hovered === link.sourceId ||
+                  hovered === link.targetId;
+                const dimmed = hovered !== null && !isHovered;
+                return (
+                  <path
+                    key={link.id}
+                    d={makeRibbonPath(link)}
+                    fill={link.color}
+                    fillOpacity={isSelected ? 0.56 : isHovered ? 0.52 : dimmed ? 0.1 : 0.28}
+                    className={link.filterKey ? 'sankey-link clickable' : 'sankey-link'}
+                    onMouseEnter={() => setHovered(link.id)}
+                    onMouseLeave={() => setHovered(null)}
+                    onClick={() => {
+                      if (link.filterKey) onSelectFilter(link.filterKey);
+                    }}
+                  >
+                    <title>{`${link.label}: ${formatNumber(link.count)} (${link.pctOfParent})`}</title>
+                  </path>
+                );
+              })}
+            </g>
+
+            {/* Nodes */}
+            <g>
+              {geom.nodes.map((node) => {
+                const isSelected = Boolean(node.filterKey && activeFilter === node.filterKey);
+                const isHovered = hovered === node.id;
+                const dimmed =
+                  hovered !== null &&
+                  !isHovered &&
+                  !geom.links.some(
+                    (l) =>
+                      (l.id === hovered && (l.sourceId === node.id || l.targetId === node.id)) ||
+                      (l.sourceId === hovered && l.targetId === node.id) ||
+                      (l.targetId === hovered && l.sourceId === node.id)
+                  );
+                const midY = node.y + node.h / 2;
+
+                return (
+                  <g
+                    key={node.id}
+                    className={node.filterKey ? 'sankey-node clickable' : 'sankey-node'}
+                    opacity={dimmed ? 0.45 : 1}
+                    onMouseEnter={() => setHovered(node.id)}
+                    onMouseLeave={() => setHovered(null)}
+                    onClick={() => {
+                      if (node.filterKey) {
+                        onSelectFilter(isSelected ? 'all' : node.filterKey);
+                      }
+                    }}
+                  >
+                    <rect
+                      x={node.x}
+                      y={node.y}
+                      width={BAR_W}
+                      height={node.h}
+                      rx={3}
+                      fill={node.color}
+                      stroke={isSelected || isHovered ? '#ffffff' : 'rgba(7,10,15,0.6)'}
+                      strokeWidth={isSelected ? 2 : 1}
+                    />
+
+                    {node.labelSide === 'left' && (
+                      <g>
+                        <text
+                          x={node.x - 12}
+                          y={midY - 8}
+                          textAnchor="end"
+                          fill="#e5edf8"
+                          fontSize="12.5"
+                          fontWeight="700"
+                          fontFamily="Inter, system-ui, sans-serif"
+                        >
+                          {node.label}
+                        </text>
+                        <text
+                          x={node.x - 12}
+                          y={midY + 9}
+                          textAnchor="end"
+                          fill={node.color}
+                          fontSize="14"
+                          fontWeight="700"
+                          fontFamily="JetBrains Mono, ui-monospace, monospace"
+                        >
+                          {formatNumber(node.count)}
+                        </text>
+                        <text
+                          x={node.x - 12}
+                          y={midY + 23}
+                          textAnchor="end"
+                          fill="#64748b"
+                          fontSize="10"
+                          fontFamily="JetBrains Mono, ui-monospace, monospace"
+                        >
+                          {node.sublabel}
+                        </text>
+                      </g>
+                    )}
+
+                    {node.labelSide === 'top' && (
+                      <g>
+                        <text
+                          x={node.x + BAR_W / 2}
+                          y={node.y - 22}
+                          textAnchor="middle"
+                          fill="#e5edf8"
+                          fontSize="11.5"
+                          fontWeight="700"
+                          fontFamily="Inter, system-ui, sans-serif"
+                        >
+                          {node.label}
+                        </text>
+                        <text
+                          x={node.x + BAR_W / 2}
+                          y={node.y - 8}
+                          textAnchor="middle"
+                          fill={node.color}
+                          fontSize="10.5"
+                          fontWeight="700"
+                          fontFamily="JetBrains Mono, ui-monospace, monospace"
+                        >
+                          {formatNumber(node.count)} ({node.pctText})
+                        </text>
+                      </g>
+                    )}
+
+                    {node.labelSide === 'right' && (
+                      <g>
+                        <text
+                          x={node.x + BAR_W + 10}
+                          y={midY - 3}
+                          textAnchor="start"
+                          fill="#e5edf8"
+                          fontSize="11.5"
+                          fontWeight="700"
+                          fontFamily="Inter, system-ui, sans-serif"
+                        >
+                          {node.label}
+                        </text>
+                        <text
+                          x={node.x + BAR_W + 10}
+                          y={midY + 12}
+                          textAnchor="start"
+                          fill="#91a4be"
+                          fontSize="10"
+                          fontFamily="JetBrains Mono, ui-monospace, monospace"
+                        >
+                          <tspan fill={node.color} fontWeight="700">
+                            {formatNumber(node.count)}
+                          </tspan>
+                          {` · ${node.pctText}`}
+                          {node.sublabel ? ` · ${node.sublabel}` : ''}
+                        </text>
+                      </g>
+                    )}
+                  </g>
+                );
+              })}
+            </g>
+          </svg>
+        )}
+      </div>
+    </div>
+  );
+}
