@@ -14,7 +14,11 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from tesla_osint.config import Settings
-from tesla_osint.storage import StateStore, upload_batch_if_configured
+from tesla_osint.storage import (
+    StateStore,
+    download_batch_if_configured,
+    upload_batch_if_configured,
+)
 
 SYSTEM_PROMPT = """You are an expert vehicle analyst inspecting low-resolution public traffic camera crops from Austin, Texas to detect the 2026 Tesla Cybercab (purpose-built 2-seat autonomous robotaxi).
 
@@ -76,6 +80,16 @@ def parse_verification_json(raw_text: str) -> VerificationResult:
     return VerificationResult.model_validate(data)
 
 
+def format_exemplar_label(stem: str) -> str:
+    """Format clear positive/negative few-shot label from exemplar filename stem."""
+    low = stem.lower()
+    if low.startswith("cybercab"):
+        return f"Positive exemplar — CONFIRMED Tesla Cybercab ({stem}):"
+    if low.startswith("neg"):
+        return f"Negative exemplar — NOT a Cybercab ({stem}):"
+    return f"Exemplar ({stem}):"
+
+
 def load_exemplars(exemplar_dir: Path | None) -> list[tuple[str, Path]]:
     """Load optional few-shot exemplar crops from assets/exemplars/."""
     if exemplar_dir is None or not exemplar_dir.exists():
@@ -128,8 +142,8 @@ def verify_with_gemini(
         client = _make_gemini_client(settings)
 
     contents: list[Any] = []
-    for label, ex_path in exemplars or []:
-        contents.append(f"Exemplar ({label}):")
+    for stem, ex_path in exemplars or []:
+        contents.append(format_exemplar_label(stem))
         contents.append(types.Part.from_bytes(data=ex_path.read_bytes(), mime_type="image/jpeg"))
 
     contents.append(build_verification_prompt(candidate))
@@ -178,8 +192,8 @@ def verify_with_anthropic(
     ]
 
     user_content: list[dict[str, Any]] = []
-    for label, ex_path in exemplars or []:
-        user_content.append({"type": "text", "text": f"Exemplar ({label}):"})
+    for stem, ex_path in exemplars or []:
+        user_content.append({"type": "text", "text": format_exemplar_label(stem)})
         user_content.append(
             {
                 "type": "image",
@@ -253,12 +267,12 @@ def run_verification_batch(
     store: StateStore,
     *,
     provider: Literal["gemini", "anthropic", "dry-run"] = "dry-run",
-    limit: int = 10,
+    limit: int = 25,
     min_heuristic: float = 0.0,
     model: str | None = None,
     exemplar_dir: Path | None = None,
     unverified_only: bool = True,
-    max_workers: int = 4,
+    max_workers: int = 8,
 ) -> list[dict[str, Any]]:
     """Run Stage-3 verification across the top-ranked candidates concurrently."""
     candidates = store.get_top_candidates(
@@ -273,6 +287,43 @@ def run_verification_batch(
     if provider == "dry-run":
         return [verify_dry_run(cand) for cand in candidates]
 
+    # Recover crops/context from GCS for candidates created by earlier stateless executions
+    if settings.gcs_bucket:
+        missing_items: list[tuple[str, Path]] = []
+        for cand in candidates:
+            cid = str(cand["candidate_id"])
+            crop_p = Path(str(cand["crop_path"]))
+            if not crop_p.exists():
+                missing_items.append((f"crops/{cid}.jpg", crop_p))
+            ctx_str = cand.get("context_path")
+            if ctx_str and not Path(str(ctx_str)).exists():
+                missing_items.append((f"context/{cid}.jpg", Path(str(ctx_str))))
+        if missing_items:
+            download_batch_if_configured(
+                settings.gcs_bucket,
+                missing_items,
+                max_workers=settings.gcs_upload_workers,
+            )
+
+    results: list[dict[str, Any]] = []
+    ready_candidates: list[dict[str, Any]] = []
+    for cand in candidates:
+        cid = str(cand["candidate_id"])
+        if not Path(str(cand["crop_path"])).exists():
+            payload = {"error": "crop_missing_in_local_and_gcs"}
+            store.update_candidate_vlm(
+                candidate_id=cid,
+                verdict="missing_asset",
+                confidence=0.0,
+                payload=payload,
+            )
+            results.append({"candidate_id": cid, "verdict": "missing_asset", "confidence": 0.0})
+        else:
+            ready_candidates.append(cand)
+
+    if not ready_candidates:
+        return results
+
     shared_client: Any = None
     if provider == "gemini":
         shared_client = _make_gemini_client(settings)
@@ -283,7 +334,9 @@ def run_verification_batch(
     else:
         raise ValueError(f"Unsupported provider: {provider}")
 
-    def _call_one(cand: dict[str, Any]) -> tuple[dict[str, Any], VerificationResult | None, str | None]:
+    def _call_one(
+        cand: dict[str, Any],
+    ) -> tuple[dict[str, Any], VerificationResult | None, str | None]:
         try:
             if provider == "gemini":
                 res = verify_with_gemini(
@@ -297,13 +350,12 @@ def run_verification_batch(
         except Exception as exc:
             return cand, None, str(exc)
 
-    results: list[dict[str, Any]] = []
     hit_uploads: list[tuple[str, bytes | Path, str]] = []
     hits_dir = settings.data_dir / "hits"
 
-    workers = max(1, min(max_workers, len(candidates)))
+    workers = max(1, min(max_workers, len(ready_candidates)))
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [executor.submit(_call_one, cand) for cand in candidates]
+        futures = [executor.submit(_call_one, cand) for cand in ready_candidates]
         for fut in as_completed(futures):
             cand, res, err = fut.result()
             cand_id = str(cand["candidate_id"])

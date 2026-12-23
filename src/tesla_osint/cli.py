@@ -254,7 +254,12 @@ def review_cmd(
     out_path = output or settings.review_path
     with StateStore(settings.db_path) as store:
         count = generate_review_html(
-            store, out_path, cameras=cameras, limit=limit, min_heuristic=min_heuristic
+            store,
+            out_path,
+            cameras=cameras,
+            limit=limit,
+            min_heuristic=min_heuristic,
+            gcs_bucket=settings.gcs_bucket if from_gcs else None,
         )
     console.print(f"[green]Wrote {count} candidates to {out_path}[/green]")
 
@@ -368,10 +373,12 @@ def run_cycle_cmd(
         "gemini", "--verify-provider"
     ),
     verify_min_heuristic: float = typer.Option(0.28, "--verify-min-heuristic", min=0.0, max=1.0),
-    max_verify: int = typer.Option(10, "--max-verify", min=0, max=50),
+    max_verify: int = typer.Option(25, "--max-verify", min=0, max=50),
     exemplar_dir: Path | None = typer.Option(None, "--exemplar-dir"),
 ) -> None:
     """Stateless single-cycle runner for Cloud Run Jobs (syncs state/catalog with GCS)."""
+    from tesla_osint.verifier import load_exemplars
+
     settings = Settings()
     settings.ensure_dirs()
     cycle_ts = int(time.time())
@@ -381,6 +388,13 @@ def run_cycle_cmd(
     download_file_if_configured(settings.gcs_bucket, "state/state.db", settings.db_path)
     download_file_if_configured(settings.gcs_bucket, "state/catalog.json", settings.catalog_path)
 
+    resolved_exemplar_dir = exemplar_dir
+    if resolved_exemplar_dir is None:
+        default_ex = Path("assets/exemplars")
+        if default_ex.exists() and load_exemplars(default_ex):
+            resolved_exemplar_dir = default_ex
+    exemplars_used = len(load_exemplars(resolved_exemplar_dir))
+
     cameras = _load_or_sync_catalog(settings)
     selected = filter_cameras(cameras, geofence=geofence, limit=max_cameras)
     if not selected:
@@ -389,6 +403,7 @@ def run_cycle_cmd(
 
     verify_summary: dict[str, object] = {
         "attempted": 0,
+        "exemplars_used": exemplars_used,
         "verdicts": {},
         "hits": 0,
         "errors": 0,
@@ -413,7 +428,7 @@ def run_cycle_cmd(
                 provider=verify_provider,
                 limit=max_verify,
                 min_heuristic=verify_min_heuristic,
-                exemplar_dir=exemplar_dir,
+                exemplar_dir=resolved_exemplar_dir,
             )
             verdict_counts: Counter[str] = Counter()
             err_samples: list[str] = []
@@ -433,6 +448,7 @@ def run_cycle_cmd(
                     else settings.anthropic_screen_model
                 ),
                 "attempted": len(v_results),
+                "exemplars_used": exemplars_used,
                 "verdicts": dict(verdict_counts),
                 "hits": verdict_counts["confirmed_cybercab"]
                 + verdict_counts["possible_needs_review"],

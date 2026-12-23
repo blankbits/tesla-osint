@@ -129,3 +129,55 @@ def test_store_labels_stats_and_interactive_review(tmp_path: Path) -> None:
         assert 'data-label="tesla_cybercab"' in content
         assert 'data-label="hard_negative"' in content
         assert "tesla_osint_labels_v1" in content
+
+
+def test_missing_crop_marked_missing_asset(tmp_path: Path) -> None:
+    from tesla_osint.config import Settings
+    from tesla_osint.storage import StateStore
+    from tesla_osint.verifier import run_verification_batch
+
+    settings = Settings(data_dir=tmp_path, gcs_bucket=None)
+    with StateStore(settings.db_path) as store:
+        store.insert_frame(
+            frame_id="f1",
+            camera_id="93",
+            captured_at=1700000000.0,
+            last_modified=None,
+            sha256="abc123",
+            width=1920,
+            height=1080,
+            mean_luma=120.0,
+            is_daytime=True,
+            local_path=str(tmp_path / "missing_frame.jpg"),
+        )
+        store.insert_candidate(
+            candidate_id="missing_c1",
+            frame_id="f1",
+            camera_id="93",
+            bbox=[0, 0, 50, 50],
+            crop_width=50,
+            crop_height=50,
+            yolo_conf=0.8,
+            heuristic_score=0.5,
+            heuristic_details={},
+            crop_path=str(tmp_path / "missing_crop.jpg"),
+            context_path=str(tmp_path / "missing_ctx.jpg"),
+        )
+        results = run_verification_batch(settings, store, provider="gemini", limit=5)
+        assert results == [
+            {"candidate_id": "missing_c1", "verdict": "missing_asset", "confidence": 0.0}
+        ]
+        # Subsequent unverified-only fetch should no longer include missing_c1
+        assert store.get_top_candidates(limit=5, unverified_only=True) == []
+
+
+def test_real_exemplars_loaded_and_labeled() -> None:
+    from tesla_osint.verifier import format_exemplar_label, load_exemplars
+
+    exemplars = load_exemplars(Path("assets/exemplars"))
+    assert len(exemplars) == 4
+    stems = [s for s, _ in exemplars]
+    assert sum(1 for s in stems if s.startswith("cybercab_")) == 3
+    assert sum(1 for s in stems if s.startswith("neg_")) == 1
+    assert "CONFIRMED Tesla Cybercab" in format_exemplar_label("cybercab_01_rear_high_cam565")
+    assert "NOT a Cybercab" in format_exemplar_label("neg_01_warm_suv_cam380")

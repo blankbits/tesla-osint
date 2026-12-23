@@ -52,6 +52,7 @@ COPY --from=builder /app/models /app/models
 WORKDIR /app
 COPY README.md ./
 COPY scripts/ ./scripts/
+COPY assets/ ./assets/
 
 # Run as non-root user
 RUN useradd --create-home --shell /bin/bash appuser && \
@@ -60,4 +61,4 @@ RUN useradd --create-home --shell /bin/bash appuser && \
 USER appuser
 
 ENTRYPOINT ["tesla-osint"]
-CMD ["run-cycle", "--geofence", "downtown_core", "--max-cameras", "210", "--min-heuristic", "0.18", "--neg-sample-rate", "0.02", "--verify", "--max-verify", "10"]
+CMD ["run-cycle", "--geofence", "downtown_core", "--max-cameras", "210", "--min-heuristic", "0.18", "--neg-sample-rate", "0.02", "--verify", "--verify-min-heuristic", "0.28", "--max-verify", "25"]

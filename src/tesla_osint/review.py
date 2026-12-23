@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from tesla_osint.catalog import CameraRecord
-from tesla_osint.storage import StateStore
+from tesla_osint.storage import StateStore, download_batch_if_configured
 
 LABEL_CLASSES: list[tuple[str, str]] = [
     ("tesla_cybercab", "Cybercab"),
@@ -38,6 +38,7 @@ def generate_review_html(
     cameras: list[CameraRecord] | None = None,
     limit: int = 50,
     min_heuristic: float = 0.0,
+    gcs_bucket: str | None = None,
 ) -> int:
     """Build a self-contained HTML labeling gallery with localStorage & JSON export."""
     cam_map = {c.camera_id: c.location_name for c in (cameras or [])}
@@ -46,6 +47,19 @@ def generate_review_html(
         min_heuristic=min_heuristic,
         prioritize_hits=True,
     )
+
+    if gcs_bucket and candidates:
+        missing_items: list[tuple[str, Path]] = []
+        for cand in candidates:
+            cid_raw = str(cand["candidate_id"])
+            crop_p = Path(str(cand["crop_path"]))
+            if not crop_p.exists():
+                missing_items.append((f"crops/{cid_raw}.jpg", crop_p))
+            ctx_str = cand.get("context_path")
+            if ctx_str and not Path(str(ctx_str)).exists():
+                missing_items.append((f"context/{cid_raw}.jpg", Path(str(ctx_str))))
+        if missing_items:
+            download_batch_if_configured(gcs_bucket, missing_items)
 
     initial_labels: dict[str, str] = {}
     cards_html: list[str] = []

@@ -530,3 +530,39 @@ def upload_batch_if_configured(
                 obj_path, gs_uri = result
                 uploaded[obj_path] = gs_uri
     return uploaded
+
+
+def download_batch_if_configured(
+    bucket_name: str | None,
+    items: Sequence[tuple[str, Path]],
+    *,
+    max_workers: int = 12,
+) -> dict[str, bool]:
+    """Download multiple (object_path, dest_path) entries in parallel.
+
+    Returns a mapping of {object_path: True|False} indicating download success.
+    """
+    if not bucket_name or not items:
+        return {}
+    from google.api_core.exceptions import NotFound
+
+    bucket = _get_gcs_client().bucket(bucket_name)
+
+    def _download_one(entry: tuple[str, Path]) -> tuple[str, bool]:
+        obj_path, dest_path = entry
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        blob = bucket.blob(obj_path)
+        try:
+            blob.download_to_filename(str(dest_path))
+            return obj_path, True
+        except NotFound:
+            return obj_path, False
+
+    results: dict[str, bool] = {}
+    workers = max(1, min(max_workers, len(items)))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(_download_one, entry) for entry in items]
+        for fut in as_completed(futures):
+            obj_path, ok = fut.result()
+            results[obj_path] = ok
+    return results
