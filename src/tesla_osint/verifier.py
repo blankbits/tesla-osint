@@ -6,13 +6,15 @@ import base64
 import json
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from tesla_osint.config import Settings
-from tesla_osint.storage import StateStore
+from tesla_osint.storage import StateStore, upload_batch_if_configured
 
 SYSTEM_PROMPT = """You are an expert vehicle analyst inspecting low-resolution public traffic camera crops from Austin, Texas to detect the 2026 Tesla Cybercab (purpose-built 2-seat autonomous robotaxi).
 
@@ -98,26 +100,32 @@ def _image_to_b64(path: Path) -> str:
     return base64.b64encode(path.read_bytes()).decode("ascii")
 
 
+def _make_gemini_client(settings: Settings) -> Any:
+    from google import genai
+
+    use_vertex = bool(os.getenv("GOOGLE_GENAI_USE_VERTEXAI")) or not os.getenv("GEMINI_API_KEY")
+    if use_vertex:
+        return genai.Client(
+            vertexai=True,
+            project=settings.gcp_project,
+            location=settings.vertex_location,
+        )
+    return genai.Client()
+
+
 def verify_with_gemini(
     candidate: dict[str, Any],
     settings: Settings,
     *,
     model: str | None = None,
     exemplars: list[tuple[str, Path]] | None = None,
+    client: Any = None,
 ) -> VerificationResult:
     """Verify a candidate crop using Google Gemini (google-genai SDK)."""
-    from google import genai
     from google.genai import types
 
-    use_vertex = bool(os.getenv("GOOGLE_GENAI_USE_VERTEXAI")) or not os.getenv("GEMINI_API_KEY")
-    if use_vertex:
-        client = genai.Client(
-            vertexai=True,
-            project=settings.gcp_project,
-            location=settings.gcp_region,
-        )
-    else:
-        client = genai.Client()
+    if client is None:
+        client = _make_gemini_client(settings)
 
     contents: list[Any] = []
     for label, ex_path in exemplars or []:
@@ -153,11 +161,14 @@ def verify_with_anthropic(
     *,
     model: str | None = None,
     exemplars: list[tuple[str, Path]] | None = None,
+    client: Any = None,
 ) -> VerificationResult:
     """Verify a candidate crop using Anthropic Claude with prompt caching."""
     import anthropic
 
-    client = anthropic.Anthropic()
+    if client is None:
+        client = anthropic.Anthropic()
+
     system_blocks: list[dict[str, Any]] = [
         {
             "type": "text",
@@ -180,7 +191,6 @@ def verify_with_anthropic(
             }
         )
     if user_content:
-        # Cache few-shot exemplars alongside the system prompt
         user_content[-1]["cache_control"] = {"type": "ephemeral"}
 
     user_content.append({"type": "text", "text": build_verification_prompt(candidate)})
@@ -248,36 +258,98 @@ def run_verification_batch(
     model: str | None = None,
     exemplar_dir: Path | None = None,
     unverified_only: bool = True,
+    max_workers: int = 4,
 ) -> list[dict[str, Any]]:
-    """Run Stage-3 verification across the top-ranked candidates."""
+    """Run Stage-3 verification across the top-ranked candidates concurrently."""
     candidates = store.get_top_candidates(
         limit=limit,
         min_heuristic=min_heuristic,
         unverified_only=unverified_only if provider != "dry-run" else False,
     )
+    if not candidates:
+        return []
+
     exemplars = load_exemplars(exemplar_dir)
+    if provider == "dry-run":
+        return [verify_dry_run(cand) for cand in candidates]
+
+    shared_client: Any = None
+    if provider == "gemini":
+        shared_client = _make_gemini_client(settings)
+    elif provider == "anthropic":
+        import anthropic
+
+        shared_client = anthropic.Anthropic()
+    else:
+        raise ValueError(f"Unsupported provider: {provider}")
+
+    def _call_one(cand: dict[str, Any]) -> tuple[dict[str, Any], VerificationResult | None, str | None]:
+        try:
+            if provider == "gemini":
+                res = verify_with_gemini(
+                    cand, settings, model=model, exemplars=exemplars, client=shared_client
+                )
+            else:
+                res = verify_with_anthropic(
+                    cand, settings, model=model, exemplars=exemplars, client=shared_client
+                )
+            return cand, res, None
+        except Exception as exc:
+            return cand, None, str(exc)
+
     results: list[dict[str, Any]] = []
+    hit_uploads: list[tuple[str, bytes | Path, str]] = []
+    hits_dir = settings.data_dir / "hits"
 
-    for cand in candidates:
-        if provider == "dry-run":
-            payload = verify_dry_run(cand)
-            results.append(payload)
-            continue
+    workers = max(1, min(max_workers, len(candidates)))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(_call_one, cand) for cand in candidates]
+        for fut in as_completed(futures):
+            cand, res, err = fut.result()
+            cand_id = str(cand["candidate_id"])
+            if err is not None or res is None:
+                results.append({"candidate_id": cand_id, "error": err or "unknown_error"})
+                continue
 
-        if provider == "gemini":
-            res = verify_with_gemini(cand, settings, model=model, exemplars=exemplars)
-        elif provider == "anthropic":
-            res = verify_with_anthropic(cand, settings, model=model, exemplars=exemplars)
-        else:
-            raise ValueError(f"Unsupported provider: {provider}")
+            payload = res.model_dump()
+            store.update_candidate_vlm(
+                candidate_id=cand_id,
+                verdict=res.verdict,
+                confidence=res.confidence,
+                payload=payload,
+            )
+            results.append({"candidate_id": cand_id, **payload})
 
-        payload = res.model_dump()
-        store.update_candidate_vlm(
-            candidate_id=cand["candidate_id"],
-            verdict=res.verdict,
-            confidence=res.confidence,
-            payload=payload,
+            if res.verdict in {"confirmed_cybercab", "possible_needs_review"}:
+                hits_dir.mkdir(parents=True, exist_ok=True)
+                ts = float(cand.get("captured_at") or datetime.now(tz=UTC).timestamp())
+                dt = datetime.fromtimestamp(ts, tz=UTC)
+                prefix = f"hits/{dt.year:04d}/{dt.month:02d}/{dt.day:02d}/{cand_id}"
+                hit_doc = {
+                    "candidate_id": cand_id,
+                    "camera_id": cand["camera_id"],
+                    "captured_at": ts,
+                    "timestamp_utc": dt.isoformat(),
+                    "yolo_conf": cand.get("yolo_conf"),
+                    "heuristic_score": cand.get("heuristic_score"),
+                    "vlm": payload,
+                }
+                hit_path = hits_dir / f"{cand_id}.json"
+                hit_bytes = (json.dumps(hit_doc, indent=2) + "\n").encode("utf-8")
+                hit_path.write_bytes(hit_bytes)
+                hit_uploads.append((f"{prefix}.json", hit_bytes, "application/json"))
+                crop_p = Path(cand["crop_path"])
+                if crop_p.exists():
+                    hit_uploads.append((f"{prefix}_crop.jpg", crop_p, "image/jpeg"))
+                ctx_str = cand.get("context_path")
+                if ctx_str and Path(ctx_str).exists():
+                    hit_uploads.append((f"{prefix}_context.jpg", Path(ctx_str), "image/jpeg"))
+
+    if hit_uploads:
+        upload_batch_if_configured(
+            settings.gcs_bucket,
+            hit_uploads,
+            max_workers=settings.gcs_upload_workers,
         )
-        results.append({"candidate_id": cand["candidate_id"], **payload})
 
     return results

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from tesla_osint.config import Settings
-from tesla_osint.storage import StateStore, upload_file_if_configured
+from tesla_osint.storage import StateStore, upload_batch_if_configured
 
 # COCO class IDs used by stock YOLO11 weights
 COCO_CAR_ID = 2
@@ -299,6 +300,16 @@ class VehicleDetector:
         return boxes
 
 
+def _should_sample_negative(candidate_id: str, rate: float) -> bool:
+    if rate <= 0.0:
+        return False
+    if rate >= 1.0:
+        return True
+    digest = hashlib.blake2b(candidate_id.encode("utf-8"), digest_size=4).digest()
+    bucket = int.from_bytes(digest, "big") / 0x1_0000_0000
+    return bucket < rate
+
+
 def process_unprocessed_frames(
     settings: Settings,
     store: StateStore,
@@ -306,6 +317,7 @@ def process_unprocessed_frames(
     *,
     max_frames: int = 100,
     min_heuristic_to_save: float = 0.0,
+    neg_sample_rate: float = 0.0,
     tiled: bool = False,
     weights: str | None = None,
 ) -> dict[str, int]:
@@ -313,7 +325,13 @@ def process_unprocessed_frames(
     settings.ensure_dirs()
     frames = store.get_unprocessed_frames(limit=max_frames)
     if not frames:
-        return {"frames_processed": 0, "vehicles_detected": 0, "candidates_saved": 0}
+        return {
+            "frames_processed": 0,
+            "vehicles_detected": 0,
+            "candidates_saved": 0,
+            "sampled_negatives": 0,
+            "filtered_low_score": 0,
+        }
 
     if detector is None:
         detector = VehicleDetector(
@@ -323,7 +341,15 @@ def process_unprocessed_frames(
             tiled=tiled,
         )
 
-    summary = {"frames_processed": 0, "vehicles_detected": 0, "candidates_saved": 0}
+    summary = {
+        "frames_processed": 0,
+        "vehicles_detected": 0,
+        "candidates_saved": 0,
+        "sampled_negatives": 0,
+        "filtered_low_score": 0,
+    }
+    upload_items: list[tuple[str, bytes | Path, str]] = []
+
     for row in frames:
         frame_path = Path(row["local_path"])
         if not frame_path.exists():
@@ -352,10 +378,17 @@ def process_unprocessed_frames(
             )
             crop = img.crop((cx1, cy1, cx2, cy2))
             score, details = score_cybercab_heuristic(crop, is_daytime=is_daytime)
-            if score < min_heuristic_to_save:
-                continue
-
             cand_id = f"{row['frame_id']}_det{idx:03d}"
+
+            sampled_neg = False
+            if score < min_heuristic_to_save:
+                if _should_sample_negative(cand_id, neg_sample_rate):
+                    sampled_neg = True
+                    details["sampled_negative"] = True
+                else:
+                    summary["filtered_low_score"] += 1
+                    continue
+
             crop_path = settings.crops_dir / f"{cand_id}.jpg"
             ctx_path = settings.context_dir / f"{cand_id}.jpg"
             crop.save(crop_path, format="JPEG", quality=92)
@@ -364,18 +397,8 @@ def process_unprocessed_frames(
             ctx_img = make_som_context(img, (box.x1, box.y1, box.x2, box.y2), label=label)
             ctx_img.save(ctx_path, format="JPEG", quality=85)
 
-            upload_file_if_configured(
-                settings.gcs_bucket,
-                f"crops/{cand_id}.jpg",
-                crop_path,
-                content_type="image/jpeg",
-            )
-            upload_file_if_configured(
-                settings.gcs_bucket,
-                f"context/{cand_id}.jpg",
-                ctx_path,
-                content_type="image/jpeg",
-            )
+            upload_items.append((f"crops/{cand_id}.jpg", crop_path, "image/jpeg"))
+            upload_items.append((f"context/{cand_id}.jpg", ctx_path, "image/jpeg"))
 
             store.insert_candidate(
                 candidate_id=cand_id,
@@ -391,5 +414,14 @@ def process_unprocessed_frames(
                 context_path=str(ctx_path),
             )
             summary["candidates_saved"] += 1
+            if sampled_neg:
+                summary["sampled_negatives"] += 1
+
+    if upload_items:
+        upload_batch_if_configured(
+            settings.gcs_bucket,
+            upload_items,
+            max_workers=settings.gcs_upload_workers,
+        )
 
     return summary

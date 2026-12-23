@@ -66,3 +66,72 @@ def test_synthetic_composite_and_yolo_labels() -> None:
     assert parts[0] == "0"
     coords = [float(p) for p in parts[1:]]
     assert all(0.0 <= c <= 1.0 for c in coords)
+
+
+def test_detector_deterministic_neg_sample_rate(tmp_path) -> None:
+    from tesla_osint.config import Settings
+    from tesla_osint.detector import (
+        DetectionBox,
+        _should_sample_negative,
+        process_unprocessed_frames,
+    )
+    from tesla_osint.storage import StateStore
+
+    assert _should_sample_negative("cam_1_det000", 0.0) is False
+    assert _should_sample_negative("cam_1_det000", 1.0) is True
+    assert _should_sample_negative("cam_1_det000", 0.35) == _should_sample_negative("cam_1_det000", 0.35)
+
+    class FakeDetector:
+        def detect(self, _img):
+            return [DetectionBox(10, 10, 130, 90, 0.9, 2)]
+
+    settings = Settings(data_dir=tmp_path)
+    settings.ensure_dirs()
+    frame_path = settings.raw_dir / "f1.jpg"
+    Image.new("RGB", (200, 150), color=(240, 240, 240)).save(frame_path, format="JPEG")
+
+    with StateStore(settings.db_path) as store:
+        store.insert_frame(
+            frame_id="f1",
+            camera_id="100",
+            captured_at=1700000000.0,
+            last_modified=None,
+            sha256="abc",
+            width=200,
+            height=150,
+            mean_luma=240.0,
+            is_daytime=True,
+            local_path=str(frame_path),
+        )
+        summary_drop = process_unprocessed_frames(
+            settings,
+            store,
+            detector=FakeDetector(),  # type: ignore[arg-type]
+            min_heuristic_to_save=0.95,
+            neg_sample_rate=0.0,
+        )
+        assert summary_drop["filtered_low_score"] == 1
+        assert summary_drop["candidates_saved"] == 0
+
+    with StateStore(tmp_path / "state2.db") as store2:
+        store2.insert_frame(
+            frame_id="f1",
+            camera_id="100",
+            captured_at=1700000000.0,
+            last_modified=None,
+            sha256="abc",
+            width=200,
+            height=150,
+            mean_luma=240.0,
+            is_daytime=True,
+            local_path=str(frame_path),
+        )
+        summary_keep = process_unprocessed_frames(
+            settings,
+            store2,
+            detector=FakeDetector(),  # type: ignore[arg-type]
+            min_heuristic_to_save=0.95,
+            neg_sample_rate=1.0,
+        )
+        assert summary_keep["sampled_negatives"] == 1
+        assert summary_keep["candidates_saved"] == 1

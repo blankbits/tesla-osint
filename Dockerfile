@@ -60,4 +60,4 @@ RUN useradd --create-home --shell /bin/bash appuser && \
 USER appuser
 
 ENTRYPOINT ["tesla-osint"]
-CMD ["run-cycle", "--geofence", "downtown_core", "--max-cameras", "100"]
+CMD ["run-cycle", "--geofence", "downtown_core", "--max-cameras", "210", "--min-heuristic", "0.18", "--neg-sample-rate", "0.02", "--verify", "--max-verify", "10"]

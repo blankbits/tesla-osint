@@ -193,10 +193,15 @@ async def test_poller_trips_circuit_breaker_on_429(tmp_path: Path) -> None:
 
 
 def test_gcs_file_helpers_noop_without_bucket(tmp_path: Path) -> None:
-    from tesla_osint.storage import download_file_if_configured, upload_file_if_configured
+    from tesla_osint.storage import (
+        download_file_if_configured,
+        upload_batch_if_configured,
+        upload_file_if_configured,
+    )
 
     sample = tmp_path / "state.db"
     assert download_file_if_configured(None, "state/state.db", sample) is False
     assert upload_file_if_configured(None, "state/state.db", sample) is None
     sample.write_bytes(b"ok")
     assert upload_file_if_configured(None, "state/state.db", sample) is None
+    assert upload_batch_if_configured(None, [("state/state.db", sample, "application/octet-stream")]) == {}

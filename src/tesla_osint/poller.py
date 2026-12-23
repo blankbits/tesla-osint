@@ -20,7 +20,7 @@ from PIL import Image, ImageOps
 
 from tesla_osint.catalog import CameraRecord
 from tesla_osint.config import Settings
-from tesla_osint.storage import StateStore, upload_bytes_if_configured
+from tesla_osint.storage import StateStore, upload_batch_if_configured
 
 
 class CircuitBreakerOpenError(RuntimeError):
@@ -383,6 +383,8 @@ async def poll_once(
             increment=len(sha_to_cams[sha]),
         )
 
+    pending_frames: list[dict[str, object]] = []
+    upload_items: list[tuple[str, bytes | Path, str]] = []
     for item in fetched:
         if item.sha256 in batch_placeholders:
             stats.placeholders_filtered += 1
@@ -400,26 +402,23 @@ async def poll_once(
         full_path.parent.mkdir(parents=True, exist_ok=True)
         full_path.write_bytes(item.data)
 
-        gcs_uri = upload_bytes_if_configured(
-            item.data,
-            f"raw/{rel.as_posix()}",
-            settings.gcs_bucket,
-            content_type="image/jpeg",
-        )
-
+        obj_path = f"raw/{rel.as_posix()}"
+        upload_items.append((obj_path, item.data, "image/jpeg"))
         frame_id = f"{item.camera.camera_id}_{int(item.captured_at)}_{item.sha256[:8]}"
-        store.insert_frame(
-            frame_id=frame_id,
-            camera_id=item.camera.camera_id,
-            captured_at=item.captured_at,
-            last_modified=item.last_modified,
-            sha256=item.sha256,
-            width=w,
-            height=h,
-            mean_luma=mean_luma,
-            is_daytime=is_daytime,
-            local_path=str(full_path),
-            gcs_uri=gcs_uri,
+        pending_frames.append(
+            {
+                "frame_id": frame_id,
+                "camera_id": item.camera.camera_id,
+                "captured_at": item.captured_at,
+                "last_modified": item.last_modified,
+                "sha256": item.sha256,
+                "width": w,
+                "height": h,
+                "mean_luma": mean_luma,
+                "is_daytime": is_daytime,
+                "local_path": str(full_path),
+                "obj_path": obj_path,
+            }
         )
         res_counter[f"{w}x{h}"] += 1
         if is_daytime:
@@ -427,6 +426,15 @@ async def poll_once(
         else:
             stats.night_frames += 1
         stats.saved += 1
+
+    gcs_uris = upload_batch_if_configured(
+        settings.gcs_bucket,
+        upload_items,
+        max_workers=settings.gcs_upload_workers,
+    )
+    for pf in pending_frames:
+        obj_path = str(pf.pop("obj_path"))
+        store.insert_frame(**pf, gcs_uri=gcs_uris.get(obj_path))  # type: ignore[arg-type]
 
     stats.resolutions = dict(res_counter)
     return stats

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -295,6 +298,7 @@ class StateStore:
         limit: int = 50,
         min_heuristic: float = 0.0,
         unverified_only: bool = False,
+        prioritize_hits: bool = False,
     ) -> list[dict[str, Any]]:
         query = """
             SELECT c.*, f.captured_at, f.width AS frame_width, f.height AS frame_height,
@@ -306,10 +310,20 @@ class StateStore:
         params: list[Any] = [min_heuristic]
         if unverified_only:
             query += " AND c.vlm_verdict IS NULL"
-        query += (
-            " ORDER BY COALESCE(c.embedding_score, c.heuristic_score) DESC,"
-            " c.heuristic_score DESC LIMIT ?"
-        )
+        if prioritize_hits:
+            query += (
+                " ORDER BY CASE c.vlm_verdict"
+                " WHEN 'confirmed_cybercab' THEN 0"
+                " WHEN 'possible_needs_review' THEN 1"
+                " ELSE 2 END ASC,"
+                " COALESCE(c.embedding_score, c.heuristic_score) DESC,"
+                " c.heuristic_score DESC LIMIT ?"
+            )
+        else:
+            query += (
+                " ORDER BY COALESCE(c.embedding_score, c.heuristic_score) DESC,"
+                " c.heuristic_score DESC LIMIT ?"
+            )
         params.append(limit)
         rows = self._conn.execute(query, params).fetchall()
         return [dict(r) for r in rows]
@@ -339,6 +353,20 @@ class StateStore:
         )
         self._conn.commit()
 
+    def update_candidate_human_labels(self, labels: dict[str, str]) -> int:
+        """Bulk update human_label by candidate_id; returns number of rows updated."""
+        if not labels:
+            return 0
+        updated = 0
+        for cand_id, label in labels.items():
+            cur = self._conn.execute(
+                "UPDATE candidates SET human_label = ? WHERE candidate_id = ?",
+                (str(label).strip(), str(cand_id).strip()),
+            )
+            updated += cur.rowcount
+        self._conn.commit()
+        return updated
+
     def get_labeled_candidates(self) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             """
@@ -348,6 +376,72 @@ class StateStore:
             """
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_stats_summary(self, recent_hit_limit: int = 10) -> dict[str, Any]:
+        """Return aggregate dataset, VLM verdict, human label, and hit statistics."""
+        frame_row = self._conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN is_daytime = 1 THEN 1 ELSE 0 END) AS daytime,
+                SUM(CASE WHEN is_daytime = 0 THEN 1 ELSE 0 END) AS night,
+                COUNT(DISTINCT camera_id) AS distinct_cameras
+            FROM frames
+            """
+        ).fetchone()
+        cand_total_row = self._conn.execute("SELECT COUNT(*) FROM candidates").fetchone()
+        vlm_rows = self._conn.execute(
+            "SELECT COALESCE(vlm_verdict, 'unverified') AS k, COUNT(*) AS n "
+            "FROM candidates GROUP BY k"
+        ).fetchall()
+        human_rows = self._conn.execute(
+            "SELECT COALESCE(human_label, 'unlabeled') AS k, COUNT(*) AS n "
+            "FROM candidates GROUP BY k"
+        ).fetchall()
+        hit_rows = self._conn.execute(
+            """
+            SELECT c.candidate_id, c.camera_id, c.heuristic_score, c.yolo_conf,
+                   c.vlm_verdict, c.vlm_confidence, c.human_label, f.captured_at
+            FROM candidates c
+            JOIN frames f ON f.frame_id = c.frame_id
+            WHERE c.vlm_verdict IN ('confirmed_cybercab', 'possible_needs_review')
+            ORDER BY
+                CASE c.vlm_verdict WHEN 'confirmed_cybercab' THEN 0 ELSE 1 END ASC,
+                c.vlm_confidence DESC,
+                f.captured_at DESC
+            LIMIT ?
+            """,
+            (recent_hit_limit,),
+        ).fetchall()
+        return {
+            "frames": {
+                "total": int(frame_row["total"] or 0),
+                "daytime": int(frame_row["daytime"] or 0),
+                "night": int(frame_row["night"] or 0),
+                "distinct_cameras": int(frame_row["distinct_cameras"] or 0),
+            },
+            "known_placeholders": self.count_placeholders(),
+            "candidates_total": int(cand_total_row[0] if cand_total_row else 0),
+            "vlm_verdicts": {str(r["k"]): int(r["n"]) for r in vlm_rows},
+            "human_labels": {str(r["k"]): int(r["n"]) for r in human_rows},
+            "recent_hits": [dict(r) for r in hit_rows],
+        }
+
+
+_GCS_CLIENT_LOCK = threading.Lock()
+_GCS_CLIENT: Any = None
+
+
+def _get_gcs_client() -> Any:
+    """Return a thread-safe singleton google.cloud.storage.Client."""
+    global _GCS_CLIENT
+    if _GCS_CLIENT is None:
+        with _GCS_CLIENT_LOCK:
+            if _GCS_CLIENT is None:
+                from google.cloud import storage  # Lazy optional import
+
+                _GCS_CLIENT = storage.Client()
+    return _GCS_CLIENT
 
 
 def upload_bytes_if_configured(
@@ -359,10 +453,7 @@ def upload_bytes_if_configured(
     """Upload bytes to GCS if a bucket is configured; otherwise return None."""
     if not bucket_name:
         return None
-    from google.cloud import storage  # Lazy optional import
-
-    client = storage.Client()
-    bucket = client.bucket(bucket_name)
+    bucket = _get_gcs_client().bucket(bucket_name)
     blob = bucket.blob(object_path)
     blob.upload_from_string(data, content_type=content_type)
     return f"gs://{bucket_name}/{object_path}"
@@ -377,10 +468,8 @@ def download_file_if_configured(
     if not bucket_name:
         return False
     from google.api_core.exceptions import NotFound
-    from google.cloud import storage  # Lazy optional import
 
-    client = storage.Client()
-    bucket = client.bucket(bucket_name)
+    bucket = _get_gcs_client().bucket(bucket_name)
     blob = bucket.blob(object_path)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -399,10 +488,45 @@ def upload_file_if_configured(
     """Upload a local file to GCS if bucket_name is set; otherwise return None."""
     if not bucket_name or not src_path.exists():
         return None
-    from google.cloud import storage  # Lazy optional import
-
-    client = storage.Client()
-    bucket = client.bucket(bucket_name)
+    bucket = _get_gcs_client().bucket(bucket_name)
     blob = bucket.blob(object_path)
     blob.upload_from_filename(str(src_path), content_type=content_type)
     return f"gs://{bucket_name}/{object_path}"
+
+
+def upload_batch_if_configured(
+    bucket_name: str | None,
+    items: Sequence[tuple[str, bytes | Path, str]],
+    *,
+    max_workers: int = 12,
+) -> dict[str, str]:
+    """Upload multiple (object_path, bytes_or_path, content_type) entries in parallel.
+
+    Returns a mapping of {object_path: gs_uri} for all successfully uploaded entries.
+    """
+    if not bucket_name or not items:
+        return {}
+
+    bucket = _get_gcs_client().bucket(bucket_name)
+
+    def _upload_one(entry: tuple[str, bytes | Path, str]) -> tuple[str, str] | None:
+        obj_path, payload, content_type = entry
+        blob = bucket.blob(obj_path)
+        if isinstance(payload, Path):
+            if not payload.exists():
+                return None
+            blob.upload_from_filename(str(payload), content_type=content_type)
+        else:
+            blob.upload_from_string(payload, content_type=content_type)
+        return obj_path, f"gs://{bucket_name}/{obj_path}"
+
+    uploaded: dict[str, str] = {}
+    workers = max(1, min(max_workers, len(items)))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(_upload_one, entry) for entry in items]
+        for fut in as_completed(futures):
+            result = fut.result()
+            if result is not None:
+                obj_path, gs_uri = result
+                uploaded[obj_path] = gs_uri
+    return uploaded

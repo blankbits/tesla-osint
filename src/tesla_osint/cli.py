@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -130,6 +131,7 @@ def poll_cmd(
 def detect_cmd(
     max_frames: int = typer.Option(100, "--max-frames", min=1),
     min_heuristic: float = typer.Option(0.0, "--min-heuristic", min=0.0, max=1.0),
+    neg_sample_rate: float = typer.Option(0.0, "--neg-sample-rate", min=0.0, max=1.0),
     tiled: bool = typer.Option(False, "--tiled", help="Run extra 2x2 overlapping tiled pass."),
     weights: str | None = typer.Option(None, "--weights", help="Override YOLO weights path."),
 ) -> None:
@@ -142,6 +144,7 @@ def detect_cmd(
             store,
             max_frames=max_frames,
             min_heuristic_to_save=min_heuristic,
+            neg_sample_rate=neg_sample_rate,
             tiled=tiled,
             weights=weights,
         )
@@ -233,9 +236,18 @@ def review_cmd(
     limit: int = typer.Option(50, "--limit", min=1),
     min_heuristic: float = typer.Option(0.0, "--min-heuristic", min=0.0, max=1.0),
     output: Path | None = typer.Option(None, "--output"),
+    from_gcs: bool = typer.Option(
+        False, "--from-gcs", help="Pull latest state.db and catalog.json from GCS first."
+    ),
 ) -> None:
-    """Generate a self-contained HTML review gallery of top-ranked candidates."""
+    """Generate a self-contained interactive HTML labeling gallery of top candidates."""
     settings = Settings()
+    settings.ensure_dirs()
+    if from_gcs:
+        download_file_if_configured(settings.gcs_bucket, "state/state.db", settings.db_path)
+        download_file_if_configured(
+            settings.gcs_bucket, "state/catalog.json", settings.catalog_path
+        )
     cameras = []
     if settings.catalog_path.exists():
         cameras, _ = load_catalog(settings.catalog_path)
@@ -247,6 +259,93 @@ def review_cmd(
     console.print(f"[green]Wrote {count} candidates to {out_path}[/green]")
 
 
+@app.command("status")
+def status_cmd(
+    from_gcs: bool = typer.Option(
+        False, "--from-gcs", help="Pull latest state.db from GCS before reporting."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON instead of tables."),
+) -> None:
+    """Show dataset collection progress, VLM verdicts, human labels, and top hits."""
+    settings = Settings()
+    settings.ensure_dirs()
+    if from_gcs:
+        download_file_if_configured(settings.gcs_bucket, "state/state.db", settings.db_path)
+
+    if not settings.db_path.exists():
+        console.print(f"[yellow]No state database found at {settings.db_path}[/yellow]")
+        raise typer.Exit(code=1)
+
+    with StateStore(settings.db_path) as store:
+        summary = store.get_stats_summary()
+
+    if as_json:
+        console.print_json(data=summary)
+        return
+
+    table = Table(title="tesla-osint Dataset Status")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Value", style="green")
+    frames = summary["frames"]
+    table.add_row("Total frames", str(frames["total"]))
+    table.add_row("Day / Night frames", f"{frames['daytime']} / {frames['night']}")
+    table.add_row("Distinct cameras", str(frames["distinct_cameras"]))
+    table.add_row("Known placeholder hashes", str(summary["known_placeholders"]))
+    table.add_row("Candidates saved", str(summary["candidates_total"]))
+    table.add_row("VLM verdicts", json.dumps(summary["vlm_verdicts"]))
+    table.add_row("Human labels", json.dumps(summary["human_labels"]))
+    console.print(table)
+
+    hits = summary["recent_hits"]
+    if hits:
+        ht = Table(title="Recent VLM Hits")
+        ht.add_column("Candidate ID", style="cyan")
+        ht.add_column("Cam")
+        ht.add_column("Verdict", style="yellow")
+        ht.add_column("Conf")
+        ht.add_column("Heuristic")
+        ht.add_column("Human Label")
+        for h in hits:
+            ht.add_row(
+                h["candidate_id"],
+                h["camera_id"],
+                str(h["vlm_verdict"]),
+                f"{float(h['vlm_confidence'] or 0.0):.2f}",
+                f"{float(h['heuristic_score']):.3f}",
+                str(h.get("human_label") or "—"),
+            )
+        console.print(ht)
+
+
+@app.command("import-labels")
+def import_labels_cmd(
+    labels_file: Path = typer.Argument(..., exists=True, readable=True),
+    push_gcs: bool = typer.Option(
+        False, "--push-gcs/--no-push-gcs", help="Upload updated state.db to GCS."
+    ),
+) -> None:
+    """Import a {candidate_id: label} JSON exported from review.html into state.db."""
+    settings = Settings()
+    raw = json.loads(labels_file.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        console.print("[red]Expected a JSON object mapping candidate_id -> label.[/red]")
+        raise typer.Exit(code=1)
+
+    with StateStore(settings.db_path) as store:
+        updated = store.update_candidate_human_labels(raw)
+        summary = store.get_stats_summary()
+
+    if push_gcs:
+        upload_file_if_configured(
+            settings.gcs_bucket,
+            "state/state.db",
+            settings.db_path,
+            content_type="application/x-sqlite3",
+        )
+    console.print(f"[green]Updated {updated} candidate labels.[/green]")
+    console.print(f"Human label counts: {json.dumps(summary['human_labels'])}")
+
+
 @app.command("run-cycle")
 def run_cycle_cmd(
     geofence: str | None = typer.Option(
@@ -255,12 +354,22 @@ def run_cycle_cmd(
         help=f"Geofence preset ({', '.join(sorted(GEOFENCES))}).",
     ),
     max_cameras: int | None = typer.Option(
-        100, "--max-cameras", help="Limit to N cameras closest to downtown."
+        210, "--max-cameras", help="Limit to N cameras closest to downtown."
     ),
     detect: bool = typer.Option(
         True, "--detect/--no-detect", help="Run Stage-1 YOLO cropper after polling."
     ),
-    min_heuristic: float = typer.Option(0.0, "--min-heuristic", min=0.0, max=1.0),
+    min_heuristic: float = typer.Option(0.18, "--min-heuristic", min=0.0, max=1.0),
+    neg_sample_rate: float = typer.Option(0.02, "--neg-sample-rate", min=0.0, max=1.0),
+    verify: bool = typer.Option(
+        True, "--verify/--no-verify", help="Run Stage-3 VLM screening on top unverified hits."
+    ),
+    verify_provider: Literal["gemini", "anthropic", "dry-run"] = typer.Option(
+        "gemini", "--verify-provider"
+    ),
+    verify_min_heuristic: float = typer.Option(0.28, "--verify-min-heuristic", min=0.0, max=1.0),
+    max_verify: int = typer.Option(10, "--max-verify", min=0, max=50),
+    exemplar_dir: Path | None = typer.Option(None, "--exemplar-dir"),
 ) -> None:
     """Stateless single-cycle runner for Cloud Run Jobs (syncs state/catalog with GCS)."""
     settings = Settings()
@@ -278,6 +387,13 @@ def run_cycle_cmd(
         console.print("[yellow]No cameras matched the filter.[/yellow]")
         raise typer.Exit(code=1)
 
+    verify_summary: dict[str, object] = {
+        "attempted": 0,
+        "verdicts": {},
+        "hits": 0,
+        "errors": 0,
+        "error_samples": [],
+    }
     with StateStore(settings.db_path) as store:
         poll_stats = asyncio.run(poll_once(selected, settings, store))
         detect_summary: dict[str, int] = {}
@@ -287,8 +403,44 @@ def run_cycle_cmd(
                 store,
                 max_frames=max(1, len(selected)),
                 min_heuristic_to_save=min_heuristic,
+                neg_sample_rate=neg_sample_rate,
             )
-        top = store.get_top_candidates(limit=5)
+
+        if verify and max_verify > 0 and not poll_stats.circuit_breaker_tripped:
+            v_results = run_verification_batch(
+                settings,
+                store,
+                provider=verify_provider,
+                limit=max_verify,
+                min_heuristic=verify_min_heuristic,
+                exemplar_dir=exemplar_dir,
+            )
+            verdict_counts: Counter[str] = Counter()
+            err_samples: list[str] = []
+            err_count = 0
+            for item in v_results:
+                if "error" in item:
+                    err_count += 1
+                    if len(err_samples) < 3:
+                        err_samples.append(str(item["error"])[:240])
+                elif "verdict" in item:
+                    verdict_counts[str(item["verdict"])] += 1
+            verify_summary = {
+                "provider": verify_provider,
+                "model": (
+                    settings.gemini_screen_model
+                    if verify_provider == "gemini"
+                    else settings.anthropic_screen_model
+                ),
+                "attempted": len(v_results),
+                "verdicts": dict(verdict_counts),
+                "hits": verdict_counts["confirmed_cybercab"]
+                + verdict_counts["possible_needs_review"],
+                "errors": err_count,
+                "error_samples": err_samples,
+            }
+
+        top = store.get_top_candidates(limit=5, prioritize_hits=True)
         known_placeholders = store.count_placeholders()
 
     manifest = {
@@ -299,12 +451,15 @@ def run_cycle_cmd(
         "poll": poll_stats.__dict__,
         "known_placeholders": known_placeholders,
         "detect": detect_summary,
+        "verify": verify_summary,
         "top_candidates": [
             {
                 "candidate_id": r["candidate_id"],
                 "camera_id": r["camera_id"],
                 "heuristic_score": r["heuristic_score"],
                 "yolo_conf": r["yolo_conf"],
+                "vlm_verdict": r.get("vlm_verdict"),
+                "vlm_confidence": r.get("vlm_confidence"),
             }
             for r in top
         ],
@@ -323,7 +478,10 @@ def run_cycle_cmd(
         settings.gcs_bucket, "state/state.db", settings.db_path, content_type="application/x-sqlite3"
     )
     upload_file_if_configured(
-        settings.gcs_bucket, "state/catalog.json", settings.catalog_path, content_type="application/json"
+        settings.gcs_bucket,
+        "state/catalog.json",
+        settings.catalog_path,
+        content_type="application/json",
     )
 
     console.print_json(data=manifest)

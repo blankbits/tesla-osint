@@ -50,8 +50,10 @@ class Settings(BaseSettings):
     # Storage & GCP
     data_dir: Path = Path("data")
     gcs_bucket: str | None = None
+    gcs_upload_workers: int = Field(default=12, ge=1, le=32)
     gcp_project: str = "tesla-osint"
     gcp_region: str = "us-east1"
+    vertex_location: str = "global"
 
     # Detection & heuristic defaults
     yolo_weights: str = "yolo11n.pt"
@@ -60,12 +62,16 @@ class Settings(BaseSettings):
     crop_pad_ratio: float = Field(default=0.25, ge=0.0, le=1.0)
     min_crop_dim: int = Field(default=32, ge=8, le=512)
     daytime_luma_threshold: float = Field(default=65.0, ge=0.0, le=255.0)
+    min_heuristic_upload: float = Field(default=0.18, ge=0.0, le=1.0)
+    neg_sample_rate: float = Field(default=0.02, ge=0.0, le=1.0)
 
-    # VLM defaults
-    gemini_screen_model: str = "gemini-2.5-flash-lite"
-    gemini_escalate_model: str = "gemini-2.5-flash"
+    # VLM defaults (gemini-2.5-flash-lite retired Oct 2026)
+    gemini_screen_model: str = "gemini-3.5-flash-lite"
+    gemini_escalate_model: str = "gemini-3.8-flash"
     anthropic_screen_model: str = "claude-haiku-4-5"
     anthropic_escalate_model: str = "claude-sonnet-4-5"
+    verify_min_heuristic: float = Field(default=0.28, ge=0.0, le=1.0)
+    verify_max_per_cycle: int = Field(default=10, ge=0, le=50)
 
     @model_validator(mode="after")
     def _validate_jitter(self) -> Settings:

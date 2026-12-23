@@ -68,3 +68,64 @@ def test_camera_grouped_splits_have_zero_overlap() -> None:
     assert train_cams.isdisjoint(val_cams)
     assert train_cams.isdisjoint(test_cams)
     assert val_cams.isdisjoint(test_cams)
+
+
+def test_store_labels_stats_and_interactive_review(tmp_path: Path) -> None:
+    from tesla_osint.review import generate_review_html
+    from tesla_osint.storage import StateStore
+
+    crop_p = tmp_path / "crop.jpg"
+    ctx_p = tmp_path / "ctx.jpg"
+    Image.new("RGB", (64, 64), color=(190, 165, 110)).save(crop_p, format="JPEG")
+    Image.new("RGB", (160, 90), color=(90, 90, 90)).save(ctx_p, format="JPEG")
+
+    with StateStore(tmp_path / "state.db") as store:
+        store.insert_frame(
+            frame_id="f1",
+            camera_id="200",
+            captured_at=1700000000.0,
+            last_modified=None,
+            sha256="deadbeef",
+            width=1920,
+            height=1080,
+            mean_luma=120.0,
+            is_daytime=True,
+            local_path=str(ctx_p),
+        )
+        store.insert_candidate(
+            candidate_id="c1",
+            frame_id="f1",
+            camera_id="200",
+            bbox=[10, 10, 74, 74],
+            crop_width=64,
+            crop_height=64,
+            yolo_conf=0.88,
+            heuristic_score=0.45,
+            heuristic_details={"gold_frac": 0.4},
+            crop_path=str(crop_p),
+            context_path=str(ctx_p),
+        )
+        store.update_candidate_vlm(
+            candidate_id="c1",
+            verdict="possible_needs_review",
+            confidence=0.68,
+            payload={"confuser_check": "Looks compact, no roof LiDAR."},
+        )
+        updated = store.update_candidate_human_labels({"c1": "tesla_cybercab", "missing": "waymo"})
+        assert updated == 1
+
+        stats = store.get_stats_summary()
+        assert stats["frames"]["total"] == 1
+        assert stats["candidates_total"] == 1
+        assert stats["vlm_verdicts"] == {"possible_needs_review": 1}
+        assert stats["human_labels"] == {"tesla_cybercab": 1}
+        assert len(stats["recent_hits"]) == 1
+
+        out_html = tmp_path / "review.html"
+        count = generate_review_html(store, out_html, limit=10)
+        assert count == 1
+        content = out_html.read_text(encoding="utf-8")
+        assert "Download labels.json" in content
+        assert 'data-label="tesla_cybercab"' in content
+        assert 'data-label="hard_negative"' in content
+        assert "tesla_osint_labels_v1" in content
