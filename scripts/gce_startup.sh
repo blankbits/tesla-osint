@@ -9,6 +9,9 @@ REGISTRY="https://us-east1-docker.pkg.dev"
 mkdir -p "${DATA_DIR}/raw" "${DATA_DIR}/crops" "${DATA_DIR}/context" "${DATA_DIR}/manifests"
 chown -R 1000:1000 "${DATA_DIR}"
 
+export DOCKER_CONFIG="/tmp/.docker"
+mkdir -p "${DOCKER_CONFIG}"
+
 # Authenticate Docker to Artifact Registry using the VM's metadata access token
 TOKEN="$(curl -sf -H 'Metadata-Flavor: Google' \
   'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token' \
@@ -23,6 +26,7 @@ printf '%s' "${TOKEN}" | docker login -u oauth2accesstoken --password-stdin "${R
 unset TOKEN
 
 docker pull "${IMAGE}"
+rm -rf "${DOCKER_CONFIG}"
 docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
 
 docker run -d \
