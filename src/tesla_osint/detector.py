@@ -364,9 +364,11 @@ def process_unprocessed_frames(
     neg_sample_rate: float = 0.0,
     tiled: bool = False,
     weights: str | None = None,
+    upload_crops: bool | None = None,
 ) -> dict[str, int]:
     """Run Stage-1 detection + cropping + heuristic scoring on unprocessed frames."""
     settings.ensure_dirs()
+    should_upload_crops = settings.upload_stage1_crops if upload_crops is None else upload_crops
     frames = store.get_unprocessed_frames(limit=max_frames)
     if not frames:
         return {
@@ -441,8 +443,9 @@ def process_unprocessed_frames(
             ctx_img = make_som_context(img, (box.x1, box.y1, box.x2, box.y2), label=label)
             ctx_img.save(ctx_path, format="JPEG", quality=85)
 
-            upload_items.append((f"crops/{cand_id}.jpg", crop_path, "image/jpeg"))
-            upload_items.append((f"context/{cand_id}.jpg", ctx_path, "image/jpeg"))
+            if should_upload_crops:
+                upload_items.append((f"crops/{cand_id}.jpg", crop_path, "image/jpeg"))
+                upload_items.append((f"context/{cand_id}.jpg", ctx_path, "image/jpeg"))
 
             store.insert_candidate(
                 candidate_id=cand_id,

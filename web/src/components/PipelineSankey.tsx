@@ -199,7 +199,7 @@ export function PipelineSankey({
       y: c3.y[1],
       h: c3.h[1],
       label: 'Queued ≥ 0.32',
-      sublabel: `DINOv2 ≥ ${(flow.stage2MinScore ?? 0.25).toFixed(2)}`,
+      sublabel: `DINOv2 ≥ ${(flow.stage2MinScore ?? 0.35).toFixed(2)}`,
       count: flow.queuedForVlm,
       pctText: formatPct(flow.queuedForVlm / totalCrops, 1),
       color: '#94a3b8',
@@ -213,7 +213,7 @@ export function PipelineSankey({
       y: c3.y[2],
       h: c3.h[2],
       label: 'Below Gate < 0.32',
-      sublabel: 'color / DINOv2 filtered',
+      sublabel: 'color / <56px / DINOv2',
       count: flow.belowVlmGate,
       pctText: formatPct(flow.belowVlmGate / totalCrops, 1),
       color: '#475569',
@@ -284,7 +284,7 @@ export function PipelineSankey({
       label: 'Rejected',
       sublabel:
         flow.humanAudit.humanHardNegatives > 0
-          ? `${flow.humanAudit.humanHardNegatives} hard neg · ${flow.humanAudit.humanWaymo} waymo`
+          ? `${flow.humanAudit.humanHardNegatives} human hard neg`
           : 'not cybercab',
       count: flow.rejectedNotCybercab,
       pctText: formatPct(flow.rejectedNotCybercab / totalScreened, 1),
@@ -484,8 +484,8 @@ export function PipelineSankey({
           ]
         : [],
       bullets: [
-        `Applies DINOv2 Stage-2 classifier (${embFull}) on CPU to filter lookalikes below ${(flow?.stage2MinScore ?? 0.25).toFixed(2)} before calling Gemini.`,
-        `Prioritizes the highest-scoring Stage-2-cleared crops (heuristic ≥ 0.32) each cycle for dual-image review using ${vlmShort} (${vlmFull}) at temperature 0.0, escalating positives to gemini-3.8-flash adversarial confirmation.`,
+        `Applies DINOv2 Stage-2 classifier (${embFull}) on CPU to filter lookalikes below ${(flow?.stage2MinScore ?? 0.35).toFixed(2)} before calling Gemini.`,
+        `Prioritizes the highest-scoring Stage-2-cleared crops (heuristic ≥ 0.32, ≥ 56px) each cycle for dual-image review using ${vlmShort} (${vlmFull}) at temperature 0.0, escalating positives to gemini-3.8-flash adversarial confirmation.`,
         `Sends both the tight vehicle crop and full intersection Set-of-Mark frame alongside ${exemplars} plate-blurred Austin CCTV few-shot exemplars (daytime/nighttime positives + hard negatives).`,
       ],
     },
@@ -503,7 +503,7 @@ export function PipelineSankey({
       bullets: [
         `True Positives: confirmed Cybercabs backed by clear visual cues (gold finish, two-seat coupe profile, solid aero wheels, no side mirrors/LiDAR dome).`,
         `Human Review: uncertain borderline cases routed for manual inspection rather than auto-accepted or dropped.`,
-        `Unidentifiable & Rejected: separated when motion blur/occlusion blocks verification, or when the vehicle matches another model. Manual ground-truth labels (H: CYBERCAB, H: NEGATIVE, H: WAYMO) audit precision and calibrate future thresholds.`,
+        `Unidentifiable & Rejected: separated when motion blur/occlusion blocks verification, or when the vehicle matches another model. Manual ground-truth labels (H: CYBERCAB, H: NEGATIVE, H: UNIDENT) audit precision and calibrate future thresholds.`,
       ],
     },
   };

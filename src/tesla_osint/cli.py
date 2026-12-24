@@ -24,7 +24,7 @@ from tesla_osint.embeddings import (
     train_embedding_classifier,
 )
 from tesla_osint.poller import SlidingWindowRateLimiter, poll_once
-from tesla_osint.retention import sweep_raw_retention
+from tesla_osint.retention import sweep_candidate_assets, sweep_raw_retention
 from tesla_osint.review import (
     generate_active_learning_html,
     generate_review_html,
@@ -33,6 +33,7 @@ from tesla_osint.review import (
 from tesla_osint.storage import (
     StateStore,
     download_file_if_configured,
+    mirror_protected_hits_in_gcs,
     sync_labels_from_gcs,
     upload_file_if_configured,
 )
@@ -720,6 +721,21 @@ def daemon_cmd(
             except Exception as exc:
                 console.print(f"[yellow]Startup plate backfill skipped: {exc}[/yellow]")
 
+        # 1c. Mirror confirmed/review/human-labeled assets under permanent hits/ prefix in GCS
+        if settings.gcs_bucket and not stop_requested:
+            try:
+                mirror_summary = mirror_protected_hits_in_gcs(
+                    settings.gcs_bucket,
+                    store,
+                    max_workers=settings.gcs_upload_workers,
+                )
+                console.print(
+                    json.dumps({"event": "startup_hit_mirror", **mirror_summary}),
+                    soft_wrap=True,
+                )
+            except Exception as exc:
+                console.print(f"[yellow]Startup hit mirror skipped: {exc}[/yellow]")
+
         # 2. One-time CPU backlog scoring pass with Stage-2 model before entering main loop
         if scorer is not None and stage2_startup_backlog_limit > 0 and not stop_requested:
             total_scored = 0
@@ -732,6 +748,7 @@ def daemon_cmd(
                         limit=chunk_lim,
                         min_heuristic=verify_min_heuristic,
                         unverified_only=True,
+                        min_crop_dim=settings.confirm_min_crop_dim,
                         gcs_bucket=settings.gcs_bucket,
                         scorer=scorer,
                     )
@@ -842,6 +859,7 @@ def daemon_cmd(
                         limit=stage2_limit_per_cycle,
                         min_heuristic=verify_min_heuristic,
                         unverified_only=True,
+                        min_crop_dim=settings.confirm_min_crop_dim,
                         gcs_bucket=settings.gcs_bucket,
                         scorer=scorer,
                     )
@@ -900,6 +918,14 @@ def daemon_cmd(
                     retention_hours=raw_retention_hours,
                     downsample_rate=raw_downsample_rate,
                 )
+                cand_retention = sweep_candidate_assets(
+                    settings,
+                    store,
+                    min_heuristic=verify_min_heuristic,
+                    min_embedding=active_min_embedding,
+                    min_crop_dim=settings.confirm_min_crop_dim,
+                )
+                retention_summary.update(cand_retention)
 
             review_uploaded = False
             if review_every_cycles > 0 and (cycle_idx == 1 or cycle_idx % review_every_cycles == 0):

@@ -216,7 +216,6 @@ export function RawDataTab({
                 <option value="any">Any Labeled</option>
                 <option value="tesla_cybercab">Cybercab</option>
                 <option value="hard_negative">Hard Negative</option>
-                <option value="waymo">Waymo</option>
                 <option value="unidentifiable">Unidentifiable</option>
               </select>
 

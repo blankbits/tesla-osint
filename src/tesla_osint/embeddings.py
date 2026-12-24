@@ -320,6 +320,7 @@ def score_unscored_candidates(
     limit: int = 200,
     min_heuristic: float = 0.0,
     unverified_only: bool = False,
+    min_crop_dim: int | None = None,
     gcs_bucket: str | None = None,
     batch_size: int = 32,
     max_workers: int = 12,
@@ -330,6 +331,7 @@ def score_unscored_candidates(
         limit=limit,
         min_heuristic=min_heuristic,
         unverified_only=unverified_only,
+        min_crop_dim=min_crop_dim,
     )
     if not rows:
         return 0

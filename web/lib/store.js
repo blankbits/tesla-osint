@@ -13,7 +13,16 @@ import { isPublicCybercabCandidate } from './privacy.js';
 const CACHE_DIR = process.env.TESLA_OSINT_WEB_CACHE || '/tmp/tesla-osint-web';
 const DB_LOCAL_PATH = path.join(CACHE_DIR, 'state.db');
 const SYNC_INTERVAL_MS = 60_000;
-const DEFAULT_STAGE2_MIN_EMBEDDING = 0.25;
+const DEFAULT_STAGE2_MIN_EMBEDDING = 0.35;
+const LEGACY_LABEL_REMAP = {
+  tesla_other: 'hard_negative',
+  waymo: 'hard_negative',
+};
+
+function normalizeHumanLabel(label) {
+  const cleaned = String(label || '').trim();
+  return LEGACY_LABEL_REMAP[cleaned] || cleaned;
+}
 
 function getStage2MinScore() {
   const v = Number(latestManifest?.stage2_min_score);
@@ -169,7 +178,7 @@ async function syncAuxiliaryAssets() {
       if (doc && typeof doc === 'object' && !Array.isArray(doc)) {
         for (const [k, v] of Object.entries(doc)) {
           if (typeof v === 'string' && v.trim()) {
-            merged.set(k.trim(), v.trim());
+            merged.set(k.trim(), normalizeHumanLabel(v));
           }
         }
       }
@@ -272,8 +281,9 @@ function resolveCamera(cameraId) {
 }
 
 function resolveHumanLabel(candidateId, dbLabel) {
-  if (dbLabel && String(dbLabel).trim()) return String(dbLabel).trim();
-  return gcsHumanLabels.get(String(candidateId)) || null;
+  if (dbLabel && String(dbLabel).trim()) return normalizeHumanLabel(dbLabel);
+  const gcsLbl = gcsHumanLabels.get(String(candidateId));
+  return gcsLbl ? normalizeHumanLabel(gcsLbl) : null;
 }
 
 function formatCandidateRow(row) {
@@ -347,13 +357,15 @@ function buildHumanLabelMapCounts(conn) {
     .all();
   const seen = new Set();
   for (const r of rows) {
-    const lbl = String(r.human_label).trim();
+    const lbl = normalizeHumanLabel(r.human_label);
     if (!lbl) continue;
     seen.add(String(r.candidate_id));
     counts[lbl] = (counts[lbl] || 0) + 1;
   }
-  for (const [cid, lbl] of gcsHumanLabels.entries()) {
+  for (const [cid, rawLbl] of gcsHumanLabels.entries()) {
     if (seen.has(cid)) continue;
+    const lbl = normalizeHumanLabel(rawLbl);
+    if (!lbl) continue;
     counts[lbl] = (counts[lbl] || 0) + 1;
   }
   return counts;
@@ -540,15 +552,16 @@ export function getSummary() {
   const humanTotal = Object.values(humanLabelCounts).reduce((a, b) => a + b, 0);
 
   const stage2MinScore = getStage2MinScore();
+  const minCropDim = 56;
   const gateRow = conn
     .prepare(`
       SELECT
-        SUM(CASE WHEN vlm_verdict IS NULL AND (heuristic_score < 0.32 OR (embedding_score IS NOT NULL AND embedding_score < ?)) THEN 1 ELSE 0 END) AS below_gate,
-        SUM(CASE WHEN vlm_verdict IS NULL AND heuristic_score >= 0.32 AND (embedding_score IS NULL OR embedding_score >= ?) THEN 1 ELSE 0 END) AS queued_vlm,
-        SUM(CASE WHEN vlm_verdict IS NULL AND heuristic_score >= 0.32 AND embedding_score IS NOT NULL AND embedding_score < ? THEN 1 ELSE 0 END) AS stage2_filtered
+        SUM(CASE WHEN vlm_verdict IS NULL AND (heuristic_score < 0.32 OR MIN(crop_width, crop_height) < ? OR (embedding_score IS NOT NULL AND embedding_score < ?)) THEN 1 ELSE 0 END) AS below_gate,
+        SUM(CASE WHEN vlm_verdict IS NULL AND heuristic_score >= 0.32 AND MIN(crop_width, crop_height) >= ? AND (embedding_score IS NULL OR embedding_score >= ?) THEN 1 ELSE 0 END) AS queued_vlm,
+        SUM(CASE WHEN vlm_verdict IS NULL AND heuristic_score >= 0.32 AND MIN(crop_width, crop_height) >= ? AND embedding_score IS NOT NULL AND embedding_score < ? THEN 1 ELSE 0 END) AS stage2_filtered
       FROM candidates
     `)
-    .get(stage2MinScore, stage2MinScore, stage2MinScore);
+    .get(minCropDim, stage2MinScore, minCropDim, stage2MinScore, minCropDim, stage2MinScore);
 
   const labeledIds = new Set(gcsHumanLabels.keys());
   const dbLabeledRows = conn
@@ -559,7 +572,7 @@ export function getSummary() {
   for (const r of dbLabeledRows) {
     humanMerged.set(String(r.candidate_id), {
       verdict: r.vlm_verdict ? String(r.vlm_verdict) : null,
-      label: String(r.human_label).trim(),
+      label: normalizeHumanLabel(r.human_label),
     });
   }
   const missingIds = [...labeledIds].filter((id) => !humanMerged.has(id));
@@ -578,7 +591,7 @@ export function getSummary() {
         if (lbl) {
           humanMerged.set(cid, {
             verdict: r.vlm_verdict ? String(r.vlm_verdict) : null,
-            label: lbl,
+            label: normalizeHumanLabel(lbl),
           });
         }
       }
@@ -650,7 +663,6 @@ export function getSummary() {
       humanAudit: {
         humanTruePositives: Number(humanLabelCounts.tesla_cybercab || 0),
         humanHardNegatives: Number(humanLabelCounts.hard_negative || 0),
-        humanWaymo: Number(humanLabelCounts.waymo || 0),
         humanUnidentifiable: Number(humanLabelCounts.unidentifiable || 0),
         confirmedAndHumanPos,
         confirmedUnreviewed: Math.max(0, confirmedCybercab - confirmedAndHumanPos),
@@ -728,11 +740,11 @@ function buildCandidateWhereClause(opts) {
     clauses.push('c.vlm_verdict IS NULL');
   } else if (opts.verdict === 'queued') {
     const s2Min = getStage2MinScore();
-    clauses.push('c.vlm_verdict IS NULL AND c.heuristic_score >= 0.32 AND (c.embedding_score IS NULL OR c.embedding_score >= ?)');
+    clauses.push('c.vlm_verdict IS NULL AND c.heuristic_score >= 0.32 AND MIN(c.crop_width, c.crop_height) >= 56 AND (c.embedding_score IS NULL OR c.embedding_score >= ?)');
     params.push(s2Min);
   } else if (opts.verdict === 'below_gate') {
     const s2Min = getStage2MinScore();
-    clauses.push('c.vlm_verdict IS NULL AND (c.heuristic_score < 0.32 OR (c.embedding_score IS NOT NULL AND c.embedding_score < ?))');
+    clauses.push('c.vlm_verdict IS NULL AND (c.heuristic_score < 0.32 OR MIN(c.crop_width, c.crop_height) < 56 OR (c.embedding_score IS NOT NULL AND c.embedding_score < ?))');
     params.push(s2Min);
   } else if (opts.verdict && opts.verdict !== 'all') {
     clauses.push('c.vlm_verdict = ?');

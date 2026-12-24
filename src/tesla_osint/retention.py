@@ -156,3 +156,47 @@ def sweep_raw_retention(
 
     _prune_empty_dirs(settings.raw_dir)
     return summary
+
+
+def sweep_candidate_assets(
+    settings: Settings,
+    store: StateStore,
+    *,
+    retention_hours: float | None = None,
+    min_heuristic: float | None = None,
+    min_embedding: float | None = None,
+    min_crop_dim: int | None = None,
+    now_ts: float | None = None,
+    batch_limit: int = 5000,
+) -> dict[str, int]:
+    """Prune local crop/context JPEGs for old below-gate, rejected, or unidentifiable crops."""
+    hours = (
+        settings.candidate_asset_retention_hours
+        if retention_hours is None
+        else retention_hours
+    )
+    h_thr = settings.verify_min_heuristic if min_heuristic is None else min_heuristic
+    e_thr = settings.verify_min_embedding if min_embedding is None else min_embedding
+    dim_thr = settings.confirm_min_crop_dim if min_crop_dim is None else min_crop_dim
+    now = time.time() if now_ts is None else now_ts
+    cutoff_ts = now - (hours * 3600.0)
+
+    rows = store.get_prunable_candidate_assets(
+        cutoff_ts,
+        min_heuristic=h_thr,
+        min_embedding=e_thr,
+        min_crop_dim=dim_thr,
+        limit=batch_limit,
+    )
+    pruned_files = 0
+    for row in rows:
+        for key in ("crop_path", "context_path"):
+            p_str = row.get(key)
+            if not p_str:
+                continue
+            p = Path(str(p_str))
+            if p.exists():
+                p.unlink(missing_ok=True)
+                pruned_files += 1
+
+    return {"candidate_assets_checked": len(rows), "candidate_assets_pruned": pruned_files}

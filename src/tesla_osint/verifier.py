@@ -6,6 +6,8 @@ import base64
 import json
 import os
 import re
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
@@ -192,6 +194,79 @@ def _make_gemini_client(settings: Settings) -> Any:
     return genai.Client()
 
 
+_GEMINI_CACHE_LOCK = threading.Lock()
+_GEMINI_CACHES: dict[tuple[str, str, tuple[str, ...]], tuple[str, float]] = {}
+_GEMINI_CACHE_DISABLED: set[tuple[str, str, tuple[str, ...]]] = set()
+
+
+def _cache_key(
+    model_name: str,
+    system_prompt: str,
+    exemplars: list[tuple[str, Path]] | None,
+) -> tuple[str, str, tuple[str, ...]]:
+    stems = tuple(f"{stem}:{p.stat().st_size}" if p.exists() else stem for stem, p in (exemplars or []))
+    return (model_name, str(hash(system_prompt)), stems)
+
+
+def _get_or_create_gemini_cache(
+    client: Any,
+    model_name: str,
+    system_prompt: str,
+    exemplars: list[tuple[str, Path]] | None,
+    ttl_sec: int = 3600,
+) -> str | None:
+    """Create or reuse a Vertex AI context cache for static system instructions + exemplars."""
+    if not exemplars or not hasattr(client, "caches"):
+        return None
+    from google.genai import types
+
+    key = _cache_key(model_name, system_prompt, exemplars)
+    now = time.monotonic()
+    with _GEMINI_CACHE_LOCK:
+        if key in _GEMINI_CACHE_DISABLED:
+            return None
+        cached = _GEMINI_CACHES.get(key)
+        if cached and (cached[1] - now) > 300.0:
+            return cached[0]
+
+    exemplar_parts: list[Any] = []
+    for stem, ex_path in exemplars:
+        exemplar_parts.append(format_exemplar_label(stem))
+        exemplar_parts.append(types.Part.from_bytes(data=ex_path.read_bytes(), mime_type="image/jpeg"))
+
+    try:
+        cache = client.caches.create(
+            model=model_name,
+            config=types.CreateCachedContentConfig(
+                system_instruction=system_prompt,
+                contents=exemplar_parts,
+                ttl=f"{ttl_sec}s",
+            ),
+        )
+        cache_name = getattr(cache, "name", None)
+        if not cache_name:
+            with _GEMINI_CACHE_LOCK:
+                _GEMINI_CACHE_DISABLED.add(key)
+            return None
+        with _GEMINI_CACHE_LOCK:
+            _GEMINI_CACHES[key] = (str(cache_name), time.monotonic() + float(ttl_sec))
+        return str(cache_name)
+    except Exception:
+        with _GEMINI_CACHE_LOCK:
+            _GEMINI_CACHE_DISABLED.add(key)
+        return None
+
+
+def _evict_gemini_cache(
+    model_name: str,
+    system_prompt: str,
+    exemplars: list[tuple[str, Path]] | None,
+) -> None:
+    key = _cache_key(model_name, system_prompt, exemplars)
+    with _GEMINI_CACHE_LOCK:
+        _GEMINI_CACHES.pop(key, None)
+
+
 def verify_with_gemini(
     candidate: dict[str, Any],
     settings: Settings,
@@ -200,6 +275,7 @@ def verify_with_gemini(
     exemplars: list[tuple[str, Path]] | None = None,
     client: Any = None,
     system_prompt: str = SYSTEM_PROMPT,
+    cached_content: str | None = None,
 ) -> VerificationResult:
     """Verify a candidate crop using Google Gemini (google-genai SDK)."""
     from google.genai import types
@@ -207,23 +283,48 @@ def verify_with_gemini(
     if client is None:
         client = _make_gemini_client(settings)
 
+    active_model = model or settings.gemini_screen_model
+    crop_path = Path(candidate["crop_path"])
+    crop_part = types.Part.from_bytes(data=crop_path.read_bytes(), mime_type="image/jpeg")
+    ctx_path_str = candidate.get("context_path")
+    ctx_part = (
+        types.Part.from_bytes(data=Path(ctx_path_str).read_bytes(), mime_type="image/jpeg")
+        if ctx_path_str and Path(ctx_path_str).exists()
+        else None
+    )
+    prompt_text = build_verification_prompt(candidate)
+
+    if cached_content:
+        cached_contents: list[Any] = [prompt_text, crop_part]
+        if ctx_part is not None:
+            cached_contents.append(ctx_part)
+        try:
+            resp = client.models.generate_content(
+                model=active_model,
+                contents=cached_contents,
+                config=types.GenerateContentConfig(
+                    cached_content=cached_content,
+                    response_mime_type="application/json",
+                    response_schema=VerificationResult,
+                    temperature=0.0,
+                ),
+            )
+            return parse_verification_json(resp.text or "{}")
+        except Exception:
+            _evict_gemini_cache(active_model, system_prompt, exemplars)
+
     contents: list[Any] = []
     for stem, ex_path in exemplars or []:
         contents.append(format_exemplar_label(stem))
         contents.append(types.Part.from_bytes(data=ex_path.read_bytes(), mime_type="image/jpeg"))
 
-    contents.append(build_verification_prompt(candidate))
-    crop_path = Path(candidate["crop_path"])
-    contents.append(types.Part.from_bytes(data=crop_path.read_bytes(), mime_type="image/jpeg"))
-
-    ctx_path_str = candidate.get("context_path")
-    if ctx_path_str and Path(ctx_path_str).exists():
-        contents.append(
-            types.Part.from_bytes(data=Path(ctx_path_str).read_bytes(), mime_type="image/jpeg")
-        )
+    contents.append(prompt_text)
+    contents.append(crop_part)
+    if ctx_part is not None:
+        contents.append(ctx_part)
 
     resp = client.models.generate_content(
-        model=model or settings.gemini_screen_model,
+        model=active_model,
         contents=contents,
         config=types.GenerateContentConfig(
             system_instruction=system_prompt,
@@ -443,6 +544,7 @@ def run_verification_batch(
         min_heuristic=min_heuristic,
         unverified_only=unverified_only if provider != "dry-run" else False,
         min_embedding=min_embedding,
+        min_crop_dim=settings.confirm_min_crop_dim,
     )
     if not candidates:
         return []
@@ -489,8 +591,17 @@ def run_verification_batch(
         return results
 
     shared_client: Any = None
+    screen_cache_name: str | None = None
     if provider == "gemini":
         shared_client = _make_gemini_client(settings)
+        if settings.use_context_cache:
+            screen_cache_name = _get_or_create_gemini_cache(
+                shared_client,
+                model or settings.gemini_screen_model,
+                SYSTEM_PROMPT,
+                exemplars,
+                ttl_sec=settings.context_cache_ttl_sec,
+            )
     elif provider == "anthropic":
         import anthropic
 
@@ -504,7 +615,12 @@ def run_verification_batch(
         try:
             if provider == "gemini":
                 res = verify_with_gemini(
-                    cand, settings, model=model, exemplars=exemplars, client=shared_client
+                    cand,
+                    settings,
+                    model=model,
+                    exemplars=exemplars,
+                    client=shared_client,
+                    cached_content=screen_cache_name,
                 )
             else:
                 res = verify_with_anthropic(
@@ -561,6 +677,7 @@ def run_verification_batch(
         except Exception as exc:
             return cand, None, str(exc), None
 
+    verified_uploads: list[tuple[str, bytes | Path, str]] = []
     hit_uploads: list[tuple[str, bytes | Path, str]] = []
     hits_dir = settings.data_dir / "hits"
 
@@ -585,6 +702,15 @@ def run_verification_batch(
             )
             results.append({"candidate_id": cand_id, **payload, "confidence": confidence})
 
+            # Upload crops/context to GCS only for VLM-screened candidates (30-day lifecycle)
+            crop_p = Path(cand["crop_path"])
+            ctx_str = cand.get("context_path")
+            ctx_p = Path(ctx_str) if ctx_str else None
+            if crop_p.exists():
+                verified_uploads.append((f"crops/{cand_id}.jpg", crop_p, "image/jpeg"))
+            if ctx_p is not None and ctx_p.exists():
+                verified_uploads.append((f"context/{cand_id}.jpg", ctx_p, "image/jpeg"))
+
             if verdict in {"confirmed_cybercab", "possible_needs_review"}:
                 hits_dir.mkdir(parents=True, exist_ok=True)
                 ts = float(cand.get("captured_at") or datetime.now(tz=UTC).timestamp())
@@ -603,17 +729,18 @@ def run_verification_batch(
                 hit_bytes = (json.dumps(hit_doc, indent=2) + "\n").encode("utf-8")
                 hit_path.write_bytes(hit_bytes)
                 hit_uploads.append((f"{prefix}.json", hit_bytes, "application/json"))
-                crop_p = Path(cand["crop_path"])
                 if crop_p.exists():
                     hit_uploads.append((f"{prefix}_crop.jpg", crop_p, "image/jpeg"))
-                ctx_str = cand.get("context_path")
-                if ctx_str and Path(ctx_str).exists():
-                    hit_uploads.append((f"{prefix}_context.jpg", Path(ctx_str), "image/jpeg"))
+                    hit_uploads.append((f"hits/crops/{cand_id}.jpg", crop_p, "image/jpeg"))
+                if ctx_p is not None and ctx_p.exists():
+                    hit_uploads.append((f"{prefix}_context.jpg", ctx_p, "image/jpeg"))
+                    hit_uploads.append((f"hits/context/{cand_id}.jpg", ctx_p, "image/jpeg"))
 
-    if hit_uploads:
+    all_uploads = verified_uploads + hit_uploads
+    if all_uploads:
         upload_batch_if_configured(
             settings.gcs_bucket,
-            hit_uploads,
+            all_uploads,
             max_workers=settings.gcs_upload_workers,
         )
 
@@ -662,9 +789,19 @@ def backfill_plate_boxes(
             if not Path(str(c["crop_path"])).exists()
         ]
         if missing:
-            download_batch_if_configured(
+            dl_res = download_batch_if_configured(
                 settings.gcs_bucket, missing, max_workers=settings.gcs_upload_workers
             )
+            fallback_hits = [
+                (f"hits/crops/{c['candidate_id']}.jpg", Path(str(c["crop_path"])))
+                for c in candidates
+                if not dl_res.get(f"crops/{c['candidate_id']}.jpg", True)
+                and not Path(str(c["crop_path"])).exists()
+            ]
+            if fallback_hits:
+                download_batch_if_configured(
+                    settings.gcs_bucket, fallback_hits, max_workers=settings.gcs_upload_workers
+                )
 
     ready = [c for c in candidates if Path(str(c["crop_path"])).exists()]
     if not ready:

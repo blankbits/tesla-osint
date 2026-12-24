@@ -12,6 +12,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+LEGACY_LABEL_REMAP: dict[str, str] = {
+    "tesla_other": "hard_negative",
+    "waymo": "hard_negative",
+}
+
+
+def normalize_human_label(label: str) -> str:
+    """Collapse removed legacy label classes into hard_negative."""
+    cleaned = str(label).strip()
+    return LEGACY_LABEL_REMAP.get(cleaned, cleaned)
+
 
 @dataclass(slots=True)
 class CameraState:
@@ -23,6 +34,7 @@ class CameraState:
     last_poll_at: float | None = None
     consecutive_errors: int = 0
     consecutive_placeholders: int = 0
+    consecutive_unchanged: int = 0
     backoff_until: float | None = None
 
 
@@ -51,6 +63,7 @@ class StateStore:
                 last_poll_at REAL,
                 consecutive_errors INTEGER NOT NULL DEFAULT 0,
                 consecutive_placeholders INTEGER NOT NULL DEFAULT 0,
+                consecutive_unchanged INTEGER NOT NULL DEFAULT 0,
                 backoff_until REAL
             );
 
@@ -116,6 +129,11 @@ class StateStore:
                 "ALTER TABLE camera_state "
                 "ADD COLUMN consecutive_placeholders INTEGER NOT NULL DEFAULT 0"
             )
+        if "consecutive_unchanged" not in cam_cols:
+            self._conn.execute(
+                "ALTER TABLE camera_state "
+                "ADD COLUMN consecutive_unchanged INTEGER NOT NULL DEFAULT 0"
+            )
         if "backoff_until" not in cam_cols:
             self._conn.execute("ALTER TABLE camera_state ADD COLUMN backoff_until REAL")
 
@@ -129,6 +147,10 @@ class StateStore:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_frames_retention_captured "
             "ON frames(retention_state, captured_at)"
+        )
+        self._conn.execute(
+            "UPDATE candidates SET human_label = 'hard_negative' "
+            "WHERE human_label IN ('tesla_other', 'waymo')"
         )
         self._conn.commit()
 
@@ -162,8 +184,14 @@ class StateStore:
             last_poll_at=row["last_poll_at"],
             consecutive_errors=int(row["consecutive_errors"]),
             consecutive_placeholders=int(row["consecutive_placeholders"] or 0),
+            consecutive_unchanged=int(row["consecutive_unchanged"] or 0),
             backoff_until=row["backoff_until"],
         )
+
+    def get_camera_last_poll_map(self) -> dict[str, float | None]:
+        """Return mapping of camera_id -> last_poll_at for oldest-first polling."""
+        rows = self._conn.execute("SELECT camera_id, last_poll_at FROM camera_state").fetchall()
+        return {str(r["camera_id"]): r["last_poll_at"] for r in rows}
 
     def upsert_camera_state(self, state: CameraState) -> None:
         self._conn.execute(
@@ -171,8 +199,8 @@ class StateStore:
             INSERT INTO camera_state (
                 camera_id, etag, last_modified, expires_at,
                 last_sha256, last_poll_at, consecutive_errors,
-                consecutive_placeholders, backoff_until
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                consecutive_placeholders, consecutive_unchanged, backoff_until
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(camera_id) DO UPDATE SET
                 etag = excluded.etag,
                 last_modified = excluded.last_modified,
@@ -181,6 +209,7 @@ class StateStore:
                 last_poll_at = excluded.last_poll_at,
                 consecutive_errors = excluded.consecutive_errors,
                 consecutive_placeholders = excluded.consecutive_placeholders,
+                consecutive_unchanged = excluded.consecutive_unchanged,
                 backoff_until = excluded.backoff_until
             """,
             (
@@ -192,6 +221,7 @@ class StateStore:
                 state.last_poll_at,
                 state.consecutive_errors,
                 state.consecutive_placeholders,
+                state.consecutive_unchanged,
                 state.backoff_until,
             ),
         )
@@ -358,14 +388,51 @@ class StateStore:
         *,
         min_heuristic: float = 0.0,
         unverified_only: bool = False,
+        min_crop_dim: int | None = None,
     ) -> list[dict[str, Any]]:
         query = "SELECT * FROM candidates WHERE embedding_score IS NULL AND heuristic_score >= ?"
         params: list[Any] = [min_heuristic]
         if unverified_only:
             query += " AND vlm_verdict IS NULL"
+        if min_crop_dim is not None and min_crop_dim > 0:
+            query += " AND MIN(crop_width, crop_height) >= ?"
+            params.append(min_crop_dim)
         query += " ORDER BY heuristic_score DESC, created_at DESC LIMIT ?"
         params.append(limit)
         rows = self._conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_prunable_candidate_assets(
+        self,
+        cutoff_ts: float,
+        *,
+        min_heuristic: float,
+        min_embedding: float,
+        min_crop_dim: int,
+        limit: int = 5000,
+    ) -> list[dict[str, Any]]:
+        """Return non-protected candidates whose local crop/context files can be pruned."""
+        rows = self._conn.execute(
+            """
+            SELECT candidate_id, crop_path, context_path
+            FROM candidates
+            WHERE created_at < ?
+              AND human_label IS NULL
+              AND (
+                  vlm_verdict IS NULL
+                  OR vlm_verdict NOT IN ('confirmed_cybercab', 'possible_needs_review')
+              )
+              AND (
+                  vlm_verdict IS NOT NULL
+                  OR heuristic_score < ?
+                  OR (embedding_score IS NOT NULL AND embedding_score < ?)
+                  OR MIN(crop_width, crop_height) < ?
+              )
+            ORDER BY created_at ASC
+            LIMIT ?
+            """,
+            (cutoff_ts, min_heuristic, min_embedding, min_crop_dim, limit),
+        ).fetchall()
         return [dict(r) for r in rows]
 
     # --- Candidates ---
@@ -418,6 +485,7 @@ class StateStore:
         unverified_only: bool = False,
         prioritize_hits: bool = False,
         min_embedding: float | None = None,
+        min_crop_dim: int | None = None,
     ) -> list[dict[str, Any]]:
         query = """
             SELECT c.*, f.captured_at, f.width AS frame_width, f.height AS frame_height,
@@ -432,6 +500,9 @@ class StateStore:
         if min_embedding is not None and min_embedding > 0.0:
             query += " AND (c.embedding_score IS NULL OR c.embedding_score >= ?)"
             params.append(min_embedding)
+        if min_crop_dim is not None and min_crop_dim > 0:
+            query += " AND MIN(c.crop_width, c.crop_height) >= ?"
+            params.append(min_crop_dim)
         if prioritize_hits:
             query += (
                 " ORDER BY CASE c.vlm_verdict"
@@ -483,7 +554,7 @@ class StateStore:
         for cand_id, label in labels.items():
             cur = self._conn.execute(
                 "UPDATE candidates SET human_label = ? WHERE candidate_id = ?",
-                (str(label).strip(), str(cand_id).strip()),
+                (normalize_human_label(label), str(cand_id).strip()),
             )
             updated += cur.rowcount
         self._conn.commit()
@@ -716,8 +787,84 @@ def sync_labels_from_gcs(
             files += 1
             for k, v in raw.items():
                 if isinstance(v, str) and v.strip():
-                    merged[str(k).strip()] = v.strip()
+                    merged[str(k).strip()] = normalize_human_label(v)
 
     updated = store.update_candidate_human_labels(merged) if merged else 0
     return {"files": files, "labels_loaded": len(merged), "rows_updated": updated}
+
+
+def mirror_protected_hits_in_gcs(
+    bucket_name: str | None,
+    store: StateStore,
+    *,
+    max_workers: int = 12,
+) -> dict[str, int]:
+    """Ensure confirmed, review, and human-labeled candidates have permanent copies under hits/."""
+    if not bucket_name:
+        return {"checked": 0, "copied": 0, "already_present": 0, "missing": 0}
+
+    rows = store._conn.execute(
+        """
+        SELECT candidate_id, crop_path, context_path
+        FROM candidates
+        WHERE vlm_verdict IN ('confirmed_cybercab', 'possible_needs_review')
+           OR human_label IS NOT NULL
+        """
+    ).fetchall()
+    if not rows:
+        return {"checked": 0, "copied": 0, "already_present": 0, "missing": 0}
+
+    bucket = _get_gcs_client().bucket(bucket_name)
+
+    def _ensure_one(row: Any) -> str:
+        cid = str(row["candidate_id"])
+        specs = [
+            (f"hits/crops/{cid}.jpg", f"crops/{cid}.jpg", row["crop_path"]),
+            (f"hits/context/{cid}.jpg", f"context/{cid}.jpg", row["context_path"]),
+        ]
+        saw_copy = False
+        saw_missing = False
+        for dst_name, src_name, local_str in specs:
+            if not src_name.startswith("crops/") and not local_str:
+                continue
+            dst_blob = bucket.blob(dst_name)
+            if dst_blob.exists():
+                continue
+            local_p = Path(str(local_str)) if local_str else None
+            src_blob = bucket.blob(src_name)
+            if src_blob.exists():
+                bucket.copy_blob(src_blob, bucket, dst_name)
+                saw_copy = True
+            elif local_p is not None and local_p.exists():
+                dst_blob.upload_from_filename(str(local_p), content_type="image/jpeg")
+                saw_copy = True
+            else:
+                saw_missing = True
+        if saw_copy:
+            return "copied"
+        if saw_missing:
+            return "missing"
+        return "already_present"
+
+    copied = 0
+    already_present = 0
+    missing = 0
+    workers = max(1, min(max_workers, len(rows)))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(_ensure_one, r) for r in rows]
+        for fut in as_completed(futures):
+            status = fut.result()
+            if status == "copied":
+                copied += 1
+            elif status == "missing":
+                missing += 1
+            else:
+                already_present += 1
+
+    return {
+        "checked": len(rows),
+        "copied": copied,
+        "already_present": already_present,
+        "missing": missing,
+    }
 

@@ -52,7 +52,7 @@ docker run -d \
   --raw-downsample-rate 0.02 \
   --verify \
   --verify-min-heuristic 0.32 \
-  --verify-min-embedding 0.25 \
+  --verify-min-embedding 0.35 \
   --stage2-gcs-object models/stage2_dinov2_v2.joblib \
   --startup-verify-burst 150 \
   --max-verify 50 \

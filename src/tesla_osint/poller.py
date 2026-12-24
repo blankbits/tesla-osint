@@ -335,7 +335,11 @@ async def poll_once(
                     state.expires_at = expires_at
                 state.consecutive_errors = 0
                 state.consecutive_placeholders = 0
-                state.backoff_until = None
+                state.consecutive_unchanged += 1
+                if state.consecutive_unchanged >= settings.stale_backoff_threshold:
+                    state.backoff_until = poll_ts + float(settings.stale_backoff_sec)
+                else:
+                    state.backoff_until = None
                 store.upsert_camera_state(state)
                 return
 
@@ -368,13 +372,19 @@ async def poll_once(
                 return
 
             state.consecutive_placeholders = 0
-            state.backoff_until = None
 
             if state.last_sha256 and sha == state.last_sha256:
                 stats.unchanged_hash += 1
+                state.consecutive_unchanged += 1
+                if state.consecutive_unchanged >= settings.stale_backoff_threshold:
+                    state.backoff_until = poll_ts + float(settings.stale_backoff_sec)
+                else:
+                    state.backoff_until = None
                 store.upsert_camera_state(state)
                 return
 
+            state.consecutive_unchanged = 0
+            state.backoff_until = None
             state.last_sha256 = sha
             store.upsert_camera_state(state)
             fetched.append(
@@ -389,8 +399,21 @@ async def poll_once(
                 )
             )
 
+    last_poll_map = store.get_camera_last_poll_map()
+    ordered_cameras = [
+        cam
+        for _, cam in sorted(
+            enumerate(cameras),
+            key=lambda pair: (
+                0 if last_poll_map.get(pair[1].camera_id) is None else 1,
+                float(last_poll_map.get(pair[1].camera_id) or 0.0),
+                pair[0],
+            ),
+        )
+    ]
+
     try:
-        tasks = [asyncio.create_task(_fetch_camera(cam)) for cam in cameras]
+        tasks = [asyncio.create_task(_fetch_camera(cam)) for cam in ordered_cameras]
         await asyncio.gather(*tasks)
     finally:
         if owns_client:

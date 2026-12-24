@@ -56,14 +56,19 @@ function sendJson(res, statusCode, payload) {
 async function sendBlurredJpeg(
   res,
   cacheKey,
-  objectPath,
+  objectPaths,
   redactionHeader,
   transformFn,
   { cacheSeconds = 86400, immutable = true } = {}
 ) {
+  const paths = Array.isArray(objectPaths) ? objectPaths : [objectPaths];
   try {
     const outBuf = await getOrBlurCached(cacheKey, async () => {
-      const rawBuf = await downloadObjectBuffer(objectPath);
+      let rawBuf = null;
+      for (const objectPath of paths) {
+        rawBuf = await downloadObjectBuffer(objectPath);
+        if (rawBuf) break;
+      }
       if (!rawBuf) return null;
       return transformFn(rawBuf);
     });
@@ -80,7 +85,7 @@ async function sendBlurredJpeg(
     });
     res.end(outBuf);
   } catch (err) {
-    console.error(`Blurred media error for ${objectPath}:`, err?.message || err);
+    console.error(`Blurred media error for ${paths.join(',')}:`, err?.message || err);
     if (!res.headersSent) {
       res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
     }
@@ -176,7 +181,7 @@ const server = http.createServer(async (req, res) => {
       await sendBlurredJpeg(
         res,
         `crop:v2:${id}:${boxTag}`,
-        `crops/${id}.jpg`,
+        [`hits/crops/${id}.jpg`, `crops/${id}.jpg`],
         redactHeader,
         (rawBuf) => blurCropJpeg(rawBuf, { plateBoxes: boxes, plateChecked: checked }),
         { cacheSeconds: checked ? 86400 : 300, immutable: checked }
@@ -215,7 +220,7 @@ const server = http.createServer(async (req, res) => {
       await sendBlurredJpeg(
         res,
         `ctx:v2:${id}:${boxTag}`,
-        `context/${id}.jpg`,
+        [`hits/context/${id}.jpg`, `context/${id}.jpg`],
         redactHeader,
         (rawBuf) =>
           blurContextJpeg(rawBuf, cand.normBbox, otherBoxes, {

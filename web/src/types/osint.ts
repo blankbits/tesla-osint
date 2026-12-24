@@ -206,7 +206,6 @@ export interface PipelineFlowSummary {
   humanAudit: {
     humanTruePositives: number;
     humanHardNegatives: number;
-    humanWaymo: number;
     humanUnidentifiable: number;
     confirmedAndHumanPos: number;
     confirmedUnreviewed: number;

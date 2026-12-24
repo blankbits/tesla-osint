@@ -118,8 +118,6 @@ export function humanLabelMeta(label: string | null | undefined): {
       return { shortLabel: 'H: CYBERCAB', tone: 'green' };
     case 'hard_negative':
       return { shortLabel: 'H: NEGATIVE', tone: 'red' };
-    case 'waymo':
-      return { shortLabel: 'H: WAYMO', tone: 'cyan' };
     case 'unidentifiable':
       return { shortLabel: 'H: UNIDENT', tone: 'amber' };
     default:

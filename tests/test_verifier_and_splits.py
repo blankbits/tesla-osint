@@ -111,7 +111,7 @@ def test_store_labels_stats_and_interactive_review(tmp_path: Path) -> None:
             confidence=0.68,
             payload={"confuser_check": "Looks compact, no roof LiDAR."},
         )
-        updated = store.update_candidate_human_labels({"c1": "tesla_cybercab", "missing": "waymo"})
+        updated = store.update_candidate_human_labels({"c1": "tesla_cybercab", "missing": "hard_negative"})
         assert updated == 1
 
         stats = store.get_stats_summary()
@@ -154,9 +154,9 @@ def test_missing_crop_marked_missing_asset(tmp_path: Path) -> None:
             candidate_id="missing_c1",
             frame_id="f1",
             camera_id="93",
-            bbox=[0, 0, 50, 50],
-            crop_width=50,
-            crop_height=50,
+            bbox=[0, 0, 80, 80],
+            crop_width=80,
+            crop_height=80,
             yolo_conf=0.8,
             heuristic_score=0.5,
             heuristic_details={},
@@ -378,4 +378,117 @@ def test_sanitize_plate_boxes_and_parse_compat() -> None:
         '"plate_boxes": [[720, 590, 790, 690], [0, 0, 900, 900]]}'
     )
     assert with_plate.plate_boxes == [[720, 590, 790, 690]]
+
+
+def test_legacy_label_classes_removed_and_remapped(tmp_path: Path) -> None:
+    from tesla_osint.review import LABEL_CLASSES
+    from tesla_osint.storage import StateStore
+
+    keys = [k for k, _ in LABEL_CLASSES]
+    assert keys == ["tesla_cybercab", "hard_negative", "unidentifiable"]
+
+    with StateStore(tmp_path / "state.db") as store:
+        store.insert_frame(
+            frame_id="f1",
+            camera_id="1",
+            captured_at=1000.0,
+            last_modified=None,
+            sha256="s1",
+            width=640,
+            height=480,
+            mean_luma=120.0,
+            is_daytime=True,
+            local_path=str(tmp_path / "f1.jpg"),
+        )
+        for cid in ("c1", "c2"):
+            store.insert_candidate(
+                candidate_id=cid,
+                frame_id="f1",
+                camera_id="1",
+                bbox=[0, 0, 80, 80],
+                crop_width=80,
+                crop_height=80,
+                yolo_conf=0.9,
+                heuristic_score=0.5,
+                heuristic_details={},
+                crop_path=str(tmp_path / f"{cid}.jpg"),
+            )
+        store.update_candidate_human_labels({"c1": "waymo", "c2": "tesla_other"})
+        labels = {r["candidate_id"]: r["human_label"] for r in store.get_labeled_candidates()}
+        assert labels == {"c1": "hard_negative", "c2": "hard_negative"}
+
+        # Simulate legacy DB rows before re-running _migrate_schema
+        store._conn.execute("UPDATE candidates SET human_label = 'waymo' WHERE candidate_id = 'c1'")
+        store._conn.execute("UPDATE candidates SET human_label = 'tesla_other' WHERE candidate_id = 'c2'")
+        store._conn.commit()
+        store._migrate_schema()
+        labels_after = {r["candidate_id"]: r["human_label"] for r in store.get_labeled_candidates()}
+        assert labels_after == {"c1": "hard_negative", "c2": "hard_negative"}
+
+
+def test_verify_with_gemini_context_cache_and_fallback(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from tesla_osint.config import Settings
+    from tesla_osint.verifier import _GEMINI_CACHES, verify_with_gemini
+
+    crop_p = tmp_path / "crop.jpg"
+    crop_p.write_bytes(b"fake-crop")
+    ex_p = tmp_path / "cybercab_01.jpg"
+    ex_p.write_bytes(b"fake-ex")
+    cand = {
+        "candidate_id": "c1",
+        "camera_id": "10",
+        "crop_path": str(crop_p),
+        "is_daytime": 1,
+        "yolo_conf": 0.9,
+        "heuristic_score": 0.8,
+    }
+    ok_json = (
+        '{"observed_cues": ["gold"], "confuser_check": "ok", "image_quality": "clear", '
+        '"verdict": "not_cybercab", "confidence": 0.95, "plate_boxes": []}'
+    )
+    calls: list[object] = []
+
+    class _FakeModels:
+        def __init__(self, fail_cached: bool = False) -> None:
+            self.fail_cached = fail_cached
+
+        def generate_content(self, *, model, contents, config):
+            calls.append((model, contents, config))
+            if self.fail_cached and getattr(config, "cached_content", None):
+                raise RuntimeError("cache expired")
+            return SimpleNamespace(text=ok_json)
+
+    settings = Settings(data_dir=tmp_path)
+    fake_client = SimpleNamespace(models=_FakeModels(fail_cached=False))
+    res = verify_with_gemini(
+        cand,
+        settings,
+        exemplars=[("cybercab_01", ex_p)],
+        client=fake_client,
+        cached_content="projects/p/locations/global/cachedContents/123",
+    )
+    assert res.verdict == "not_cybercab"
+    assert len(calls) == 1
+    assert calls[0][2].cached_content == "projects/p/locations/global/cachedContents/123"
+    assert calls[0][2].system_instruction is None
+    assert len(calls[0][1]) == 2  # prompt + crop only (no inline exemplars)
+
+    # Now test fallback when cached_content call fails
+    calls.clear()
+    _GEMINI_CACHES.clear()
+    fake_client_fb = SimpleNamespace(models=_FakeModels(fail_cached=True))
+    res_fb = verify_with_gemini(
+        cand,
+        settings,
+        exemplars=[("cybercab_01", ex_p)],
+        client=fake_client_fb,
+        cached_content="projects/p/locations/global/cachedContents/expired",
+    )
+    assert res_fb.verdict == "not_cybercab"
+    assert len(calls) == 2
+    assert calls[1][2].cached_content is None
+    assert calls[1][2].system_instruction is not None
+    assert len(calls[1][1]) == 4  # exemplar label + exemplar img + prompt + crop
 

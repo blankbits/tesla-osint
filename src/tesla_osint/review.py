@@ -14,8 +14,6 @@ from tesla_osint.storage import StateStore, download_batch_if_configured
 
 LABEL_CLASSES: list[tuple[str, str]] = [
     ("tesla_cybercab", "Cybercab"),
-    ("tesla_other", "Tesla Other"),
-    ("waymo", "Waymo"),
     ("hard_negative", "Hard Neg"),
     ("unidentifiable", "Unidentifiable"),
 ]
@@ -170,8 +168,6 @@ def generate_review_html(
     .grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(520px, 1fr)); gap: 16px; }}
     .card {{ background: #1e293b; border: 2px solid #334155; border-radius: 10px; overflow: hidden; }}
     .card.labeled-tesla_cybercab {{ border-color: #22c55e; }}
-    .card.labeled-tesla_other {{ border-color: #38bdf8; }}
-    .card.labeled-waymo {{ border-color: #a855f7; }}
     .card.labeled-hard_negative {{ border-color: #f97316; }}
     .card.labeled-unidentifiable {{ border-color: #64748b; }}
     .media {{ display: grid; grid-template-columns: 180px 1fr; gap: 8px; padding: 10px; background: #0b1220; align-items: center; }}
@@ -185,8 +181,6 @@ def generate_review_html(
     .label-row {{ display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }}
     .lbl-btn {{ background: #0f172a; color: #cbd5e1; border: 1px solid #475569; border-radius: 6px; padding: 5px 9px; font-size: 11px; font-weight: 600; cursor: pointer; }}
     .lbl-btn.active.lbl-tesla_cybercab {{ background: #166534; color: #dcfce7; border-color: #22c55e; }}
-    .lbl-btn.active.lbl-tesla_other {{ background: #075985; color: #e0f2fe; border-color: #38bdf8; }}
-    .lbl-btn.active.lbl-waymo {{ background: #581c87; color: #f3e8ff; border-color: #a855f7; }}
     .lbl-btn.active.lbl-hard_negative {{ background: #9a3412; color: #ffedd5; border-color: #f97316; }}
     .lbl-btn.active.lbl-unidentifiable {{ background: #475569; color: #f1f5f9; border-color: #94a3b8; }}
     .id {{ margin-top: 8px; font-family: ui-monospace, monospace; font-size: 11px; color: #64748b; }}
@@ -589,8 +583,6 @@ def generate_active_learning_html(
     .grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(520px, 1fr)); gap: 16px; }}
     .card {{ background: #1e293b; border: 2px solid #334155; border-radius: 10px; overflow: hidden; }}
     .card.labeled-tesla_cybercab {{ border-color: #22c55e; }}
-    .card.labeled-tesla_other {{ border-color: #38bdf8; }}
-    .card.labeled-waymo {{ border-color: #a855f7; }}
     .card.labeled-hard_negative {{ border-color: #f97316; }}
     .card.labeled-unidentifiable {{ border-color: #64748b; }}
     .bucket-bar {{ display: flex; justify-content: space-between; gap: 8px; padding: 5px 12px; font-size: 11px; font-weight: 700; letter-spacing: 0.02em; }}
@@ -611,8 +603,6 @@ def generate_active_learning_html(
     .label-row {{ display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }}
     .lbl-btn {{ background: #0f172a; color: #cbd5e1; border: 1px solid #475569; border-radius: 6px; padding: 5px 9px; font-size: 11px; font-weight: 600; cursor: pointer; }}
     .lbl-btn.active.lbl-tesla_cybercab {{ background: #166534; color: #dcfce7; border-color: #22c55e; }}
-    .lbl-btn.active.lbl-tesla_other {{ background: #075985; color: #e0f2fe; border-color: #38bdf8; }}
-    .lbl-btn.active.lbl-waymo {{ background: #581c87; color: #f3e8ff; border-color: #a855f7; }}
     .lbl-btn.active.lbl-hard_negative {{ background: #9a3412; color: #ffedd5; border-color: #f97316; }}
     .lbl-btn.active.lbl-unidentifiable {{ background: #475569; color: #f1f5f9; border-color: #94a3b8; }}
     .id {{ margin-top: 8px; font-family: ui-monospace, monospace; font-size: 11px; color: #64748b; }}

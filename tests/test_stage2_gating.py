@@ -175,3 +175,54 @@ def test_compute_threshold_sweep_picks_highest_threshold_meeting_recall() -> Non
     row_25 = next(r for r in sweep if r["threshold"] == 0.25)
     assert row_25["recall"] == 1.0
     assert row_25["negative_filter_rate"] == 0.75
+
+
+def test_min_crop_dim_filters_small_crops(tmp_path: Path) -> None:
+    db_path = tmp_path / "state.db"
+    with StateStore(db_path) as store:
+        store.insert_frame(
+            frame_id="f1",
+            camera_id="100",
+            captured_at=1000.0,
+            last_modified=None,
+            sha256="s1",
+            width=640,
+            height=480,
+            mean_luma=120.0,
+            is_daytime=True,
+            local_path=str(tmp_path / "f1.jpg"),
+        )
+        store.insert_candidate(
+            candidate_id="tiny",
+            frame_id="f1",
+            camera_id="100",
+            bbox=[0, 0, 48, 80],
+            crop_width=48,
+            crop_height=80,
+            yolo_conf=0.9,
+            heuristic_score=0.90,
+            heuristic_details={},
+            crop_path=str(tmp_path / "tiny.jpg"),
+        )
+        store.insert_candidate(
+            candidate_id="ok_dim",
+            frame_id="f1",
+            camera_id="100",
+            bbox=[0, 0, 56, 72],
+            crop_width=56,
+            crop_height=72,
+            yolo_conf=0.9,
+            heuristic_score=0.60,
+            heuristic_details={},
+            crop_path=str(tmp_path / "ok_dim.jpg"),
+        )
+
+        unscored = store.get_unscored_candidates(
+            limit=20, min_heuristic=0.32, unverified_only=True, min_crop_dim=56
+        )
+        assert [r["candidate_id"] for r in unscored] == ["ok_dim"]
+
+        top = store.get_top_candidates(
+            limit=20, min_heuristic=0.32, unverified_only=True, min_crop_dim=56
+        )
+        assert [r["candidate_id"] for r in top] == ["ok_dim"]

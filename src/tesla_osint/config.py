@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     catalog_max_age_hours: float = Field(default=24.0, gt=0.0)
     placeholder_backoff_threshold: int = Field(default=3, ge=1, le=20)
     placeholder_backoff_sec: int = Field(default=3600, ge=300, le=86400)
+    stale_backoff_threshold: int = Field(default=6, ge=2, le=100)
+    stale_backoff_sec: int = Field(default=3600, ge=300, le=86400)
     min_poll_interval_sec: int = Field(default=240, ge=0, le=3600)
 
     # Storage, retention & GCP
@@ -55,7 +57,9 @@ class Settings(BaseSettings):
     gcs_bucket: str | None = None
     gcs_upload_workers: int = Field(default=12, ge=1, le=32)
     upload_raw_frames: bool = True
+    upload_stage1_crops: bool = False
     raw_retention_hours: float = Field(default=24.0, ge=1.0, le=720.0)
+    candidate_asset_retention_hours: float = Field(default=48.0, ge=1.0, le=720.0)
     raw_downsample_rate: float = Field(default=0.02, ge=0.0, le=1.0)
     disk_high_water_pct: float = Field(default=85.0, ge=50.0, le=98.0)
     gcp_project: str = "tesla-osint"
@@ -80,12 +84,14 @@ class Settings(BaseSettings):
     anthropic_screen_model: str = "claude-haiku-4-5"
     anthropic_escalate_model: str = "claude-sonnet-4-5"
     verify_min_heuristic: float = Field(default=0.32, ge=0.0, le=1.0)
-    verify_min_embedding: float = Field(default=0.25, ge=0.0, le=1.0)
+    verify_min_embedding: float = Field(default=0.35, ge=0.0, le=1.0)
     verify_max_per_cycle: int = Field(default=20, ge=0, le=200)
     confirm_min_vlm_conf_day: float = Field(default=0.95, ge=0.5, le=1.0)
     confirm_min_vlm_conf_night: float = Field(default=0.98, ge=0.5, le=1.0)
     confirm_min_crop_dim: int = Field(default=56, ge=16, le=512)
     confirm_escalate_gemini: bool = True
+    use_context_cache: bool = True
+    context_cache_ttl_sec: int = Field(default=3600, ge=300, le=86400)
 
     @model_validator(mode="after")
     def _validate_jitter(self) -> Settings:

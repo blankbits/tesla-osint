@@ -373,3 +373,207 @@ async def test_min_poll_interval_persists_across_restarts(tmp_path: Path) -> Non
             assert s3.requested == 1
             assert s3.skipped_min_interval == 0
 
+
+@pytest.mark.asyncio
+async def test_poll_once_oldest_first_and_stale_304_backoff(tmp_path: Path) -> None:
+    requested_order: list[str] = []
+    mode = {"cam_a": 304, "cam_b": 200}
+    jpg_live = _jpeg_bytes((200, 170, 95))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cam_id = "cam_a" if "cam_a" in str(request.url) else "cam_b"
+        requested_order.append(cam_id)
+        if mode[cam_id] == 304:
+            return httpx.Response(304)
+        return httpx.Response(200, content=jpg_live)
+
+    now = [10_000.0]
+    settings = Settings(
+        data_dir=tmp_path,
+        stale_backoff_threshold=3,
+        stale_backoff_sec=3600,
+        min_poll_interval_sec=0,
+        max_concurrency=1,
+        jitter_ms_min=0,
+        jitter_ms_max=0,
+    )
+    cam_a = CameraRecord(camera_id="cam_a", location_name="A")
+    cam_b = CameraRecord(camera_id="cam_b", location_name="B")
+    limiter = SlidingWindowRateLimiter(
+        max_requests_per_5min=100,
+        max_rps=100.0,
+        jitter_ms_min=0,
+        jitter_ms_max=0,
+        sleep=lambda _s: _noop_coro(),
+    )
+
+    from tesla_osint.storage import CameraState
+
+    with StateStore(settings.db_path) as store:
+        # cam_a was polled more recently than cam_b -> cam_b must be polled first
+        store.upsert_camera_state(CameraState(camera_id="cam_a", last_poll_at=9950.0))
+        store.upsert_camera_state(CameraState(camera_id="cam_b", last_poll_at=9000.0))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            s1 = await poll_once(
+                [cam_a, cam_b],
+                settings,
+                store,
+                client=client,
+                limiter=limiter,
+                now_fn=lambda: now[0],
+                upload_raw=False,
+            )
+            assert requested_order == ["cam_b", "cam_a"]
+            assert s1.not_modified == 1
+            assert store.get_camera_state("cam_a").consecutive_unchanged == 1
+            assert store.get_camera_state("cam_b").consecutive_unchanged == 0
+
+            # 2 more 304 responses trip stale backoff for cam_a
+            for _ in range(2):
+                now[0] += 10.0
+                await poll_once(
+                    [cam_a],
+                    settings,
+                    store,
+                    client=client,
+                    limiter=limiter,
+                    now_fn=lambda: now[0],
+                    upload_raw=False,
+                )
+            st_a = store.get_camera_state("cam_a")
+            assert st_a.consecutive_unchanged == 3
+            assert st_a.backoff_until is not None and st_a.backoff_until > now[0]
+
+            # Next poll skips cam_a due to stale backoff
+            now[0] += 10.0
+            s_skip = await poll_once(
+                [cam_a],
+                settings,
+                store,
+                client=client,
+                limiter=limiter,
+                now_fn=lambda: now[0],
+                upload_raw=False,
+            )
+            assert s_skip.requested == 0
+            assert s_skip.skipped_backoff == 1
+
+            # After backoff expires and fresh 200 arrives, counter resets to 0
+            mode["cam_a"] = 200
+            now[0] = st_a.backoff_until + 1.0
+            s_rec = await poll_once(
+                [cam_a],
+                settings,
+                store,
+                client=client,
+                limiter=limiter,
+                now_fn=lambda: now[0],
+                upload_raw=False,
+            )
+            assert s_rec.saved == 1
+            assert store.get_camera_state("cam_a").consecutive_unchanged == 0
+            assert store.get_camera_state("cam_a").backoff_until is None
+
+
+def test_detector_skips_stage1_upload_by_default(tmp_path: Path, monkeypatch) -> None:
+    from tesla_osint.detector import DetectionBox, process_unprocessed_frames
+
+    calls: list[object] = []
+    monkeypatch.setattr(
+        "tesla_osint.detector.upload_batch_if_configured",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or {},
+    )
+    settings = Settings(data_dir=tmp_path, gcs_bucket="fake-bucket")
+    settings.ensure_dirs()
+    frame_p = settings.raw_dir / "f1.jpg"
+    Image.new("RGB", (200, 200), color=(210, 180, 110)).save(frame_p, format="JPEG")
+
+    class _FakeDetector:
+        def detect(self, _img: Image.Image) -> list[DetectionBox]:
+            return [DetectionBox(x1=20, y1=20, x2=120, y2=120, conf=0.9, class_id=2)]
+
+    with StateStore(settings.db_path) as store:
+        store.insert_frame(
+            frame_id="f1",
+            camera_id="100",
+            captured_at=1000.0,
+            last_modified=None,
+            sha256="s1",
+            width=200,
+            height=200,
+            mean_luma=150.0,
+            is_daytime=True,
+            local_path=str(frame_p),
+        )
+        summary = process_unprocessed_frames(settings, store, detector=_FakeDetector())
+        assert summary["candidates_saved"] == 1
+        assert calls == []
+        assert (settings.crops_dir / "f1_det000.jpg").exists()
+        assert (settings.context_dir / "f1_det000.jpg").exists()
+
+
+def test_sweep_candidate_assets_prunes_dead_ends_only(tmp_path: Path) -> None:
+    from tesla_osint.retention import sweep_candidate_assets
+
+    settings = Settings(data_dir=tmp_path)
+    settings.ensure_dirs()
+    now_ts = 1_800_000_000.0
+    old_ts = now_ts - 72 * 3600.0
+
+    with StateStore(settings.db_path) as store:
+        store.insert_frame(
+            frame_id="f1",
+            camera_id="1",
+            captured_at=old_ts,
+            last_modified=None,
+            sha256="s1",
+            width=640,
+            height=480,
+            mean_luma=120.0,
+            is_daytime=True,
+            local_path=str(settings.raw_dir / "f1.jpg"),
+        )
+
+        def _add(cid: str, w: int, h: int, heur: float, emb: float | None, verdict: str | None, lbl: str | None) -> tuple[Path, Path]:
+            cp = settings.crops_dir / f"{cid}.jpg"
+            xp = settings.context_dir / f"{cid}.jpg"
+            cp.write_bytes(b"crop")
+            xp.write_bytes(b"ctx")
+            store.insert_candidate(
+                candidate_id=cid,
+                frame_id="f1",
+                camera_id="1",
+                bbox=[0, 0, w, h],
+                crop_width=w,
+                crop_height=h,
+                yolo_conf=0.8,
+                heuristic_score=heur,
+                heuristic_details={},
+                crop_path=str(cp),
+                context_path=str(xp),
+                embedding_score=emb,
+            )
+            store._conn.execute("UPDATE candidates SET created_at = ? WHERE candidate_id = ?", (old_ts, cid))
+            if verdict:
+                store.update_candidate_vlm(candidate_id=cid, verdict=verdict, confidence=0.9, payload={})
+            if lbl:
+                store.update_candidate_human_labels({cid: lbl})
+            store._conn.commit()
+            return cp, xp
+
+        low_c, low_x = _add("low_heur", 80, 80, 0.20, None, None, None)
+        small_c, small_x = _add("small", 40, 80, 0.80, None, None, None)
+        rej_c, rej_x = _add("rejected", 80, 80, 0.80, 0.50, "not_cybercab", None)
+        s2_c, s2_x = _add("stage2_low", 80, 80, 0.80, 0.20, None, None)
+        hit_c, hit_x = _add("hit", 80, 80, 0.80, 0.80, "confirmed_cybercab", None)
+        lbl_c, lbl_x = _add("labeled", 80, 80, 0.20, None, "not_cybercab", "hard_negative")
+        q_c, q_x = _add("queued", 80, 80, 0.80, 0.60, None, None)
+
+        res = sweep_candidate_assets(settings, store, now_ts=now_ts)
+        assert res["candidate_assets_pruned"] == 8
+        for p in (low_c, low_x, small_c, small_x, rej_c, rej_x, s2_c, s2_x):
+            assert not p.exists()
+        for p in (hit_c, hit_x, lbl_c, lbl_x, q_c, q_x):
+            assert p.exists()
+
