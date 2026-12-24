@@ -388,6 +388,7 @@ def run_verification_batch(
     model: str | None = None,
     exemplar_dir: Path | None = None,
     unverified_only: bool = True,
+    min_embedding: float | None = None,
     max_workers: int = 8,
 ) -> list[dict[str, Any]]:
     """Run Stage-3 verification across the top-ranked candidates concurrently."""
@@ -395,6 +396,7 @@ def run_verification_batch(
         limit=limit,
         min_heuristic=min_heuristic,
         unverified_only=unverified_only if provider != "dry-run" else False,
+        min_embedding=min_embedding,
     )
     if not candidates:
         return []

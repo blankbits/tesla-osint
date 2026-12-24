@@ -247,6 +247,7 @@ export function RawDataTab({
                 aria-label="Sort candidates"
               >
                 <option value="newest">Sort: Newest</option>
+                <option value="embedding_desc">Sort: DINOv2 ↓</option>
                 <option value="heuristic_desc">Sort: Color ↓</option>
                 <option value="vlm_desc">Sort: {vlmShort} ↓</option>
                 <option value="yolo_desc">Sort: {detShort} ↓</option>

@@ -195,6 +195,8 @@ export interface PipelineFlowSummary {
   candidatesSaved: number;
   belowVlmGate: number;
   queuedForVlm: number;
+  stage2Filtered?: number;
+  stage2MinScore?: number;
   vlmScreened: number;
   confirmedCybercab: number;
   needsHumanReview: number;

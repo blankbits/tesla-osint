@@ -33,6 +33,7 @@ from tesla_osint.review import (
 from tesla_osint.storage import (
     StateStore,
     download_file_if_configured,
+    sync_labels_from_gcs,
     upload_file_if_configured,
 )
 from tesla_osint.synthetic import generate_synthetic_dataset
@@ -188,6 +189,7 @@ def verify_cmd(
     ),
     limit: int = typer.Option(5, "--limit", min=1),
     min_heuristic: float = typer.Option(0.0, "--min-heuristic", min=0.0, max=1.0),
+    min_embedding: float | None = typer.Option(None, "--min-embedding", min=0.0, max=1.0),
     model: str | None = typer.Option(None, "--model", help="Override VLM model ID."),
     exemplar_dir: Path | None = typer.Option(None, "--exemplar-dir"),
 ) -> None:
@@ -200,6 +202,7 @@ def verify_cmd(
             provider=provider,
             limit=limit,
             min_heuristic=min_heuristic,
+            min_embedding=min_embedding,
             model=model,
             exemplar_dir=exemplar_dir,
         )
@@ -598,8 +601,17 @@ def daemon_cmd(
         "gemini", "--verify-provider"
     ),
     verify_min_heuristic: float = typer.Option(0.32, "--verify-min-heuristic", min=0.0, max=1.0),
-    max_verify: int = typer.Option(20, "--max-verify", min=0, max=50),
+    verify_min_embedding: float | None = typer.Option(
+        None, "--verify-min-embedding", min=0.0, max=1.0
+    ),
+    max_verify: int = typer.Option(20, "--max-verify", min=0, max=200),
     stage2_model: Path | None = typer.Option(None, "--stage2-model"),
+    stage2_gcs_object: str | None = typer.Option(None, "--stage2-gcs-object"),
+    stage2_limit_per_cycle: int = typer.Option(600, "--stage2-limit-per-cycle", min=0, max=5000),
+    stage2_startup_backlog_limit: int = typer.Option(
+        10000, "--stage2-startup-backlog-limit", min=0, max=50000
+    ),
+    startup_verify_burst: int = typer.Option(150, "--startup-verify-burst", min=0, max=300),
     review_every_cycles: int = typer.Option(6, "--review-every-cycles", min=0),
     review_limit: int = typer.Option(80, "--review-limit", min=10),
     retention_every_cycles: int = typer.Option(12, "--retention-every-cycles", min=1),
@@ -634,7 +646,26 @@ def daemon_cmd(
     exemplars_used = len(load_exemplars(resolved_exemplar_dir))
 
     model_path = stage2_model or settings.stage2_model_path
+    gcs_model_obj = stage2_gcs_object or settings.stage2_gcs_object
+    if gcs_model_obj and settings.gcs_bucket:
+        dl_dest = settings.data_dir / Path(gcs_model_obj).name
+        if download_file_if_configured(settings.gcs_bucket, gcs_model_obj, dl_dest):
+            model_path = dl_dest
+
     scorer = Stage2Scorer(model_path) if model_path and model_path.exists() else None
+    active_min_embedding: float | None = None
+    if scorer is not None:
+        try:
+            active_min_embedding = (
+                verify_min_embedding
+                if verify_min_embedding is not None
+                else (scorer.recommended_threshold or settings.verify_min_embedding)
+            )
+        except Exception as exc:
+            console.print(f"[yellow]Stage-2 model load failed: {exc}[/yellow]")
+            scorer = None
+            active_min_embedding = None
+
     detector = VehicleDetector(
         weights=settings.yolo_weights,
         imgsz=yolo_imgsz,
@@ -649,8 +680,96 @@ def daemon_cmd(
 
     cycle_idx = 0
     with StateStore(settings.db_path) as store:
+        # 1. Pull latest human labels from GCS so state.db stays authoritative
+        try:
+            label_sync = sync_labels_from_gcs(settings.gcs_bucket, store)
+            console.print(json.dumps({"event": "startup_label_sync", **label_sync}), soft_wrap=True)
+        except Exception as exc:
+            console.print(f"[yellow]Startup label sync skipped: {exc}[/yellow]")
+
         regate_summary = regate_unlabeled_hits(store, settings)
         console.print(json.dumps({"event": "startup_regate", **regate_summary}), soft_wrap=True)
+
+        # 2. One-time CPU backlog scoring pass with Stage-2 model before entering main loop
+        if scorer is not None and stage2_startup_backlog_limit > 0 and not stop_requested:
+            total_scored = 0
+            while total_scored < stage2_startup_backlog_limit and not stop_requested:
+                chunk_lim = min(500, stage2_startup_backlog_limit - total_scored)
+                try:
+                    n = score_unscored_candidates(
+                        store,
+                        scorer.model_path,
+                        limit=chunk_lim,
+                        min_heuristic=verify_min_heuristic,
+                        unverified_only=True,
+                        gcs_bucket=settings.gcs_bucket,
+                        scorer=scorer,
+                    )
+                except Exception as exc:
+                    console.print(f"[yellow]Startup Stage-2 backlog error: {exc}[/yellow]")
+                    break
+                total_scored += n
+                if n == 0:
+                    break
+            store.checkpoint()
+            upload_file_if_configured(
+                settings.gcs_bucket,
+                "state/state.db",
+                settings.db_path,
+                content_type="application/x-sqlite3",
+            )
+            console.print(
+                json.dumps(
+                    {
+                        "event": "startup_stage2_backlog",
+                        "scored": total_scored,
+                        "min_embedding": active_min_embedding,
+                    }
+                ),
+                soft_wrap=True,
+            )
+
+        # 3. One-time burst verification pass to drain top Stage-2-cleared queue items
+        if verify and startup_verify_burst > 0 and not stop_requested:
+            try:
+                burst_res = run_verification_batch(
+                    settings,
+                    store,
+                    provider=verify_provider,
+                    limit=startup_verify_burst,
+                    min_heuristic=verify_min_heuristic,
+                    min_embedding=active_min_embedding,
+                    exemplar_dir=resolved_exemplar_dir,
+                )
+                burst_counts: Counter[str] = Counter()
+                burst_errors = 0
+                for item in burst_res:
+                    if "error" in item:
+                        burst_errors += 1
+                    elif "verdict" in item:
+                        burst_counts[str(item["verdict"])] += 1
+                store.checkpoint()
+                upload_file_if_configured(
+                    settings.gcs_bucket,
+                    "state/state.db",
+                    settings.db_path,
+                    content_type="application/x-sqlite3",
+                )
+                console.print(
+                    json.dumps(
+                        {
+                            "event": "startup_verify_burst",
+                            "attempted": len(burst_res),
+                            "verdicts": dict(burst_counts),
+                            "errors": burst_errors,
+                            "min_embedding": active_min_embedding,
+                        }
+                    ),
+                    soft_wrap=True,
+                )
+            except Exception as exc:
+                console.print(f"[yellow]Startup verify burst skipped: {exc}[/yellow]")
+
         while not stop_requested:
             cycle_start = time.monotonic()
             cycle_ts = int(time.time())
@@ -685,12 +804,15 @@ def daemon_cmd(
                 )
 
             stage2_scored = 0
-            if scorer is not None and not stop_requested:
+            if scorer is not None and stage2_limit_per_cycle > 0 and not stop_requested:
                 try:
                     stage2_scored = score_unscored_candidates(
                         store,
                         scorer.model_path,
-                        limit=200,
+                        limit=stage2_limit_per_cycle,
+                        min_heuristic=verify_min_heuristic,
+                        unverified_only=True,
+                        gcs_bucket=settings.gcs_bucket,
                         scorer=scorer,
                     )
                 except Exception as exc:
@@ -711,6 +833,7 @@ def daemon_cmd(
                     provider=verify_provider,
                     limit=max_verify,
                     min_heuristic=verify_min_heuristic,
+                    min_embedding=active_min_embedding,
                     exemplar_dir=resolved_exemplar_dir,
                 )
                 verdict_counts: Counter[str] = Counter()
@@ -782,6 +905,7 @@ def daemon_cmd(
                 "poll": poll_stats.__dict__,
                 "detect": detect_summary,
                 "stage2_scored": stage2_scored,
+                "stage2_min_score": active_min_embedding,
                 "verify": verify_summary,
                 "retention": retention_summary,
                 "review_uploaded": review_uploaded,

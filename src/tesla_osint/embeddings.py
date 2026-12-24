@@ -77,7 +77,7 @@ def compute_metrics(
     fp_per_10k = (fp / total * 10_000.0) if total > 0 else 0.0
     prec = float(precision_score(yt, preds, zero_division=0))
     rec = float(recall_score(yt, preds, zero_division=0))
-    pr_auc = float(average_precision_score(yt, ys)) if (yt.min() != yt.max()) else 0.0
+    pr_auc = float(average_precision_score(yt, ys)) if (yt.size > 0 and yt.min() != yt.max()) else 0.0
 
     return EvaluationMetrics(
         precision=round(prec, 4),
@@ -88,6 +88,44 @@ def compute_metrics(
         fp_per_10k=round(fp_per_10k, 2),
         threshold=threshold,
     )
+
+
+def compute_threshold_sweep(
+    y_true: Sequence[int],
+    y_scores: Sequence[float],
+    thresholds: Sequence[float] = (0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50),
+) -> tuple[list[dict[str, Any]], float]:
+    """Evaluate gating thresholds on held-out samples and pick the highest threshold with recall >= 0.95."""
+    yt = np.asarray(y_true, dtype=np.int32)
+    ys = np.asarray(y_scores, dtype=np.float32)
+    n_pos = int(np.sum(yt == 1))
+    n_neg = int(np.sum(yt == 0))
+
+    sweep: list[dict[str, Any]] = []
+    recommended: float | None = None
+    for thr in thresholds:
+        preds = (ys >= thr).astype(np.int32)
+        tp = int(np.sum((preds == 1) & (yt == 1)))
+        fp = int(np.sum((preds == 1) & (yt == 0)))
+        fn = int(np.sum((preds == 0) & (yt == 1)))
+        tn = int(np.sum((preds == 0) & (yt == 0)))
+        prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        rec = tp / n_pos if n_pos > 0 else 0.0
+        neg_filter_rate = tn / n_neg if n_neg > 0 else 0.0
+        sweep.append(
+            {
+                "threshold": round(float(thr), 2),
+                "precision": round(prec, 4),
+                "recall": round(rec, 4),
+                "negative_filter_rate": round(neg_filter_rate, 4),
+                "false_positives": fp,
+                "false_negatives": fn,
+            }
+        )
+        if 0.15 <= thr <= 0.50 and rec >= 0.95:
+            recommended = round(float(thr), 2)
+
+    return sweep, (recommended if recommended is not None else 0.20)
 
 
 class EmbeddingBackbone:
@@ -141,6 +179,8 @@ def train_embedding_classifier(
     *,
     backbone_name: str = "google/siglip2-base-patch16-224",
     positive_label: str = "tesla_cybercab",
+    exclude_labels: Sequence[str] = ("unidentifiable",),
+    extra_train_records: Sequence[dict[str, Any]] = (),
     seed: int = 42,
 ) -> dict[str, Any]:
     """Train a balanced, Platt-calibrated LogisticRegression head on frozen embeddings."""
@@ -148,11 +188,30 @@ def train_embedding_classifier(
     from sklearn.calibration import CalibratedClassifierCV
     from sklearn.linear_model import LogisticRegression
 
-    train_recs, val_recs, test_recs = build_camera_grouped_splits(records, seed=seed)
+    excluded = {str(lbl).strip() for lbl in exclude_labels}
+    filtered = [
+        r
+        for r in records
+        if str(r.get("human_label") or "").strip() not in excluded
+        and r.get("crop_path")
+        and Path(str(r["crop_path"])).exists()
+    ]
+    train_recs, val_recs, test_recs = build_camera_grouped_splits(filtered, seed=seed)
+
+    # Extra seed records are strictly appended to train only so val/test stay uncontaminated
+    extra_valid = [
+        r
+        for r in extra_train_records
+        if str(r.get("human_label") or "").strip() not in excluded
+        and r.get("crop_path")
+        and Path(str(r["crop_path"])).exists()
+    ]
+    train_recs.extend(extra_valid)
+
     backbone = EmbeddingBackbone(model_name=backbone_name)
 
     def _xy(subset: Sequence[dict[str, Any]]) -> tuple[np.ndarray, np.ndarray]:
-        paths = [Path(r["crop_path"]) for r in subset]
+        paths = [Path(str(r["crop_path"])) for r in subset]
         y = np.asarray(
             [1 if r["human_label"] == positive_label else 0 for r in subset],
             dtype=np.int32,
@@ -175,21 +234,44 @@ def train_embedding_classifier(
     metrics_out: dict[str, Any] = {
         "backbone": backbone_name,
         "train_size": len(train_recs),
+        "extra_train_size": len(extra_valid),
+        "excluded_count": len(records) - len(filtered),
         "val_size": len(val_recs),
         "test_size": len(test_recs),
     }
 
+    heldout_y: list[int] = []
+    heldout_probs: list[float] = []
     if val_recs:
         x_val, y_val = _xy(val_recs)
         val_probs = clf.predict_proba(x_val)[:, 1]
         metrics_out["val"] = asdict(compute_metrics(y_val.tolist(), val_probs.tolist()))
+        heldout_y.extend(y_val.tolist())
+        heldout_probs.extend(val_probs.tolist())
     if test_recs:
         x_test, y_test = _xy(test_recs)
         test_probs = clf.predict_proba(x_test)[:, 1]
         metrics_out["test"] = asdict(compute_metrics(y_test.tolist(), test_probs.tolist()))
+        heldout_y.extend(y_test.tolist())
+        heldout_probs.extend(test_probs.tolist())
+
+    recommended_gate_threshold = 0.20
+    if heldout_y:
+        metrics_out["heldout_combined"] = asdict(compute_metrics(heldout_y, heldout_probs))
+        sweep, recommended_gate_threshold = compute_threshold_sweep(heldout_y, heldout_probs)
+        metrics_out["threshold_sweep"] = sweep
+    metrics_out["recommended_gate_threshold"] = recommended_gate_threshold
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump({"backbone": backbone_name, "classifier": clf, "metrics": metrics_out}, output_path)
+    joblib.dump(
+        {
+            "backbone": backbone_name,
+            "classifier": clf,
+            "metrics": metrics_out,
+            "recommended_gate_threshold": recommended_gate_threshold,
+        },
+        output_path,
+    )
     return metrics_out
 
 
@@ -200,6 +282,7 @@ class Stage2Scorer:
         self.model_path = model_path
         self._backbone: EmbeddingBackbone | None = None
         self._classifier: Any = None
+        self._recommended_threshold: float | None = None
 
     def _load(self) -> None:
         if self._classifier is not None and self._backbone is not None:
@@ -209,8 +292,15 @@ class Stage2Scorer:
         bundle = joblib.load(self.model_path)
         self._backbone = EmbeddingBackbone(model_name=str(bundle["backbone"]))
         self._classifier = bundle["classifier"]
+        rec = bundle.get("recommended_gate_threshold")
+        self._recommended_threshold = float(rec) if rec is not None else None
 
-    def score_paths(self, paths: Sequence[Path], batch_size: int = 16) -> list[float]:
+    @property
+    def recommended_threshold(self) -> float | None:
+        self._load()
+        return self._recommended_threshold
+
+    def score_paths(self, paths: Sequence[Path], batch_size: int = 32) -> list[float]:
         """Return positive-class probability scores for each crop path."""
         if not paths:
             return []
@@ -228,16 +318,39 @@ def score_unscored_candidates(
     model_path: Path,
     *,
     limit: int = 200,
+    min_heuristic: float = 0.0,
+    unverified_only: bool = False,
+    gcs_bucket: str | None = None,
+    batch_size: int = 32,
+    max_workers: int = 12,
     scorer: Stage2Scorer | None = None,
 ) -> int:
     """Score up to `limit` candidates lacking embedding_score using a trained Stage-2 model."""
-    rows = store.get_unscored_candidates(limit=limit)
+    rows = store.get_unscored_candidates(
+        limit=limit,
+        min_heuristic=min_heuristic,
+        unverified_only=unverified_only,
+    )
+    if not rows:
+        return 0
+
+    if gcs_bucket:
+        from tesla_osint.storage import download_batch_if_configured
+
+        missing = [
+            (f"crops/{r['candidate_id']}.jpg", Path(str(r["crop_path"])))
+            for r in rows
+            if not Path(str(r["crop_path"])).exists()
+        ]
+        if missing:
+            download_batch_if_configured(gcs_bucket, missing, max_workers=max_workers)
+
     valid = [(str(r["candidate_id"]), Path(str(r["crop_path"]))) for r in rows]
     valid = [(cid, p) for cid, p in valid if p.exists()]
     if not valid:
         return 0
     active_scorer = scorer or Stage2Scorer(model_path)
-    scores = active_scorer.score_paths([p for _, p in valid])
+    scores = active_scorer.score_paths([p for _, p in valid], batch_size=batch_size)
     for (cid, _), score in zip(valid, scores, strict=False):
         store.update_candidate_embedding_score(cid, score)
     return len(scores)

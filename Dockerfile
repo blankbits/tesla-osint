@@ -28,15 +28,18 @@ COPY src/ ./src/
 COPY scripts/ ./scripts/
 
 RUN pip install ".[detect,gcp,vlm]" "transformers>=4.45" && \
-    mkdir -p /app/models && \
-    python -c "from ultralytics import YOLO; YOLO('/app/models/yolo11n.pt')"
+    mkdir -p /app/models/hf_cache && \
+    python -c "from ultralytics import YOLO; YOLO('/app/models/yolo11n.pt')" && \
+    HF_HOME=/app/models/hf_cache python -c "from transformers import AutoImageProcessor, AutoModel; AutoImageProcessor.from_pretrained('facebook/dinov2-small'); AutoModel.from_pretrained('facebook/dinov2-small')"
 
 FROM python:3.12-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:$PATH" \
-    TESLA_OSINT_YOLO_WEIGHTS=/app/models/yolo11n.pt
+    TESLA_OSINT_YOLO_WEIGHTS=/app/models/yolo11n.pt \
+    HF_HOME=/app/models/hf_cache \
+    TRANSFORMERS_OFFLINE=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 \

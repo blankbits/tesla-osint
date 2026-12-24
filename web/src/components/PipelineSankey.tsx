@@ -199,7 +199,7 @@ export function PipelineSankey({
       y: c3.y[1],
       h: c3.h[1],
       label: 'Queued ≥ 0.32',
-      sublabel: 'awaiting VLM',
+      sublabel: `DINOv2 ≥ ${(flow.stage2MinScore ?? 0.25).toFixed(2)}`,
       count: flow.queuedForVlm,
       pctText: formatPct(flow.queuedForVlm / totalCrops, 1),
       color: '#94a3b8',
@@ -213,7 +213,7 @@ export function PipelineSankey({
       y: c3.y[2],
       h: c3.h[2],
       label: 'Below Gate < 0.32',
-      sublabel: 'low score',
+      sublabel: 'color / DINOv2 filtered',
       count: flow.belowVlmGate,
       pctText: formatPct(flow.belowVlmGate / totalCrops, 1),
       color: '#475569',
@@ -479,13 +479,14 @@ export function PipelineSankey({
         ? [
             { label: 'VLM Screened', value: formatNumber(flow.vlmScreened) },
             { label: 'Queued ≥ 0.32', value: formatNumber(flow.queuedForVlm) },
-            { label: 'Below Gate < 0.32', value: formatNumber(flow.belowVlmGate) },
+            { label: 'DINOv2 Filtered', value: formatNumber(flow.stage2Filtered ?? 0) },
+            { label: 'Below Gate', value: formatNumber(flow.belowVlmGate) },
           ]
         : [],
       bullets: [
-        `Prioritizes the highest-scoring unverified crops (heuristic ≥ 0.32) each cycle for dual-image review using ${vlmShort} (${vlmFull}) at temperature 0.0, escalating positives to gemini-3.8-flash adversarial confirmation.`,
+        `Applies DINOv2 Stage-2 classifier (${embFull}) on CPU to filter lookalikes below ${(flow?.stage2MinScore ?? 0.25).toFixed(2)} before calling Gemini.`,
+        `Prioritizes the highest-scoring Stage-2-cleared crops (heuristic ≥ 0.32) each cycle for dual-image review using ${vlmShort} (${vlmFull}) at temperature 0.0, escalating positives to gemini-3.8-flash adversarial confirmation.`,
         `Sends both the tight vehicle crop and full intersection Set-of-Mark frame alongside ${exemplars} plate-blurred Austin CCTV few-shot exemplars (daytime/nighttime positives + hard negatives).`,
-        `Enforces observe-then-decide JSON: lists visible cues and checks confusers (Model Y Juniper, Model 3, Cybertruck, Waymo I-PACE LiDAR dome, Prius/Ioniq 6) before emitting a verdict. Optional DINOv2 calibrated classifier (${embFull}) scores embeddings when enabled.`,
       ],
     },
     4: {

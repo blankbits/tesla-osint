@@ -352,16 +352,20 @@ class StateStore:
         )
         self._conn.commit()
 
-    def get_unscored_candidates(self, limit: int = 200) -> list[dict[str, Any]]:
-        rows = self._conn.execute(
-            """
-            SELECT * FROM candidates
-            WHERE embedding_score IS NULL
-            ORDER BY created_at DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
+    def get_unscored_candidates(
+        self,
+        limit: int = 200,
+        *,
+        min_heuristic: float = 0.0,
+        unverified_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM candidates WHERE embedding_score IS NULL AND heuristic_score >= ?"
+        params: list[Any] = [min_heuristic]
+        if unverified_only:
+            query += " AND vlm_verdict IS NULL"
+        query += " ORDER BY heuristic_score DESC, created_at DESC LIMIT ?"
+        params.append(limit)
+        rows = self._conn.execute(query, params).fetchall()
         return [dict(r) for r in rows]
 
     # --- Candidates ---
@@ -413,6 +417,7 @@ class StateStore:
         min_heuristic: float = 0.0,
         unverified_only: bool = False,
         prioritize_hits: bool = False,
+        min_embedding: float | None = None,
     ) -> list[dict[str, Any]]:
         query = """
             SELECT c.*, f.captured_at, f.width AS frame_width, f.height AS frame_height,
@@ -424,6 +429,9 @@ class StateStore:
         params: list[Any] = [min_heuristic]
         if unverified_only:
             query += " AND c.vlm_verdict IS NULL"
+        if min_embedding is not None and min_embedding > 0.0:
+            query += " AND (c.embedding_score IS NULL OR c.embedding_score >= ?)"
+            params.append(min_embedding)
         if prioritize_hits:
             query += (
                 " ORDER BY CASE c.vlm_verdict"
@@ -680,3 +688,36 @@ def download_batch_if_configured(
             obj_path, ok = fut.result()
             results[obj_path] = ok
     return results
+
+
+def sync_labels_from_gcs(
+    bucket_name: str | None,
+    store: StateStore,
+    *,
+    prefix: str = "labels/",
+) -> dict[str, int]:
+    """Download and merge all JSON label files under prefix from GCS into store."""
+    if not bucket_name:
+        return {"files": 0, "labels_loaded": 0, "rows_updated": 0}
+
+    bucket = _get_gcs_client().bucket(bucket_name)
+    blobs = sorted(
+        (b for b in bucket.list_blobs(prefix=prefix) if b.name.endswith(".json")),
+        key=lambda b: b.name,
+    )
+    merged: dict[str, str] = {}
+    files = 0
+    for blob in blobs:
+        try:
+            raw = json.loads(blob.download_as_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(raw, dict):
+            files += 1
+            for k, v in raw.items():
+                if isinstance(v, str) and v.strip():
+                    merged[str(k).strip()] = v.strip()
+
+    updated = store.update_candidate_human_labels(merged) if merged else 0
+    return {"files": files, "labels_loaded": len(merged), "rows_updated": updated}
+

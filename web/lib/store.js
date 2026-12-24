@@ -13,6 +13,12 @@ import { isPublicCybercabCandidate } from './privacy.js';
 const CACHE_DIR = process.env.TESLA_OSINT_WEB_CACHE || '/tmp/tesla-osint-web';
 const DB_LOCAL_PATH = path.join(CACHE_DIR, 'state.db');
 const SYNC_INTERVAL_MS = 60_000;
+const DEFAULT_STAGE2_MIN_EMBEDDING = 0.25;
+
+function getStage2MinScore() {
+  const v = Number(latestManifest?.stage2_min_score);
+  return Number.isFinite(v) && v > 0 && v <= 1 ? v : DEFAULT_STAGE2_MIN_EMBEDDING;
+}
 
 /** @type {DatabaseSync | null} */
 let db = null;
@@ -533,14 +539,16 @@ export function getSummary() {
   const humanLabelCounts = buildHumanLabelMapCounts(conn);
   const humanTotal = Object.values(humanLabelCounts).reduce((a, b) => a + b, 0);
 
+  const stage2MinScore = getStage2MinScore();
   const gateRow = conn
     .prepare(`
       SELECT
-        SUM(CASE WHEN vlm_verdict IS NULL AND heuristic_score < 0.32 THEN 1 ELSE 0 END) AS below_gate,
-        SUM(CASE WHEN vlm_verdict IS NULL AND heuristic_score >= 0.32 THEN 1 ELSE 0 END) AS queued_vlm
+        SUM(CASE WHEN vlm_verdict IS NULL AND (heuristic_score < 0.32 OR (embedding_score IS NOT NULL AND embedding_score < ?)) THEN 1 ELSE 0 END) AS below_gate,
+        SUM(CASE WHEN vlm_verdict IS NULL AND heuristic_score >= 0.32 AND (embedding_score IS NULL OR embedding_score >= ?) THEN 1 ELSE 0 END) AS queued_vlm,
+        SUM(CASE WHEN vlm_verdict IS NULL AND heuristic_score >= 0.32 AND embedding_score IS NOT NULL AND embedding_score < ? THEN 1 ELSE 0 END) AS stage2_filtered
       FROM candidates
     `)
-    .get();
+    .get(stage2MinScore, stage2MinScore, stage2MinScore);
 
   const labeledIds = new Set(gcsHumanLabels.keys());
   const dbLabeledRows = conn
@@ -631,6 +639,8 @@ export function getSummary() {
       candidatesSaved,
       belowVlmGate: Number(gateRow.below_gate || 0),
       queuedForVlm: Number(gateRow.queued_vlm || 0),
+      stage2Filtered: Number(gateRow.stage2_filtered || 0),
+      stage2MinScore,
       vlmScreened,
       confirmedCybercab,
       needsHumanReview,
@@ -717,9 +727,13 @@ function buildCandidateWhereClause(opts) {
   } else if (opts.verdict === 'unverified') {
     clauses.push('c.vlm_verdict IS NULL');
   } else if (opts.verdict === 'queued') {
-    clauses.push('c.vlm_verdict IS NULL AND c.heuristic_score >= 0.32');
+    const s2Min = getStage2MinScore();
+    clauses.push('c.vlm_verdict IS NULL AND c.heuristic_score >= 0.32 AND (c.embedding_score IS NULL OR c.embedding_score >= ?)');
+    params.push(s2Min);
   } else if (opts.verdict === 'below_gate') {
-    clauses.push('c.vlm_verdict IS NULL AND c.heuristic_score < 0.32');
+    const s2Min = getStage2MinScore();
+    clauses.push('c.vlm_verdict IS NULL AND (c.heuristic_score < 0.32 OR (c.embedding_score IS NOT NULL AND c.embedding_score < ?))');
+    params.push(s2Min);
   } else if (opts.verdict && opts.verdict !== 'all') {
     clauses.push('c.vlm_verdict = ?');
     params.push(opts.verdict);
@@ -849,6 +863,9 @@ export function queryCandidates(opts) {
 
   let orderBy = 'f.captured_at DESC, c.candidate_id DESC';
   switch (opts.sort) {
+    case 'embedding_desc':
+      orderBy = 'COALESCE(c.embedding_score, -1) DESC, c.heuristic_score DESC, f.captured_at DESC';
+      break;
     case 'heuristic_desc':
       orderBy = 'c.heuristic_score DESC, f.captured_at DESC';
       break;

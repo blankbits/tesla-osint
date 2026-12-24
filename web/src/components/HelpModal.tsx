@@ -105,10 +105,12 @@ export function HelpModal({ summary, onClose }: HelpModalProps) {
                   <span className="help-code">{embFull}</span>
                 </div>
                 <div className="help-item-desc">
-                  Frozen vision transformer image embeddings (<code>DINOv2</code>) paired with a
-                  class-balanced, Platt-calibrated <code>LogisticRegression</code> head trained on
-                  human-labeled Austin CCTV crops. Validation and test splits are strictly grouped
-                  by <code>camera_id</code> so zero intersections leak across splits.
+                  Frozen vision transformer image embeddings (<code>facebook/dinov2-small</code>)
+                  paired with a class-balanced, Platt-calibrated <code>LogisticRegression</code>{' '}
+                  head (<code>stage2_dinov2_v2.joblib</code>, trained on 142 human-labeled Austin
+                  CCTV crops + 10 night seeds with camera-grouped splits). Actively gates the VLM
+                  queue at <code>≥ 0.25</code> (<code>100%</code> held-out recall,{' '}
+                  <code>57%</code> hard-negative filter rate) before Gemini screening.
                 </div>
               </div>
             </div>

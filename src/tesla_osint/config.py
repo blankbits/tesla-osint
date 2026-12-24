@@ -72,6 +72,7 @@ class Settings(BaseSettings):
     min_heuristic_upload: float = Field(default=0.18, ge=0.0, le=1.0)
     neg_sample_rate: float = Field(default=0.02, ge=0.0, le=1.0)
     stage2_model_path: Path | None = None
+    stage2_gcs_object: str | None = None
 
     # VLM defaults (gemini-2.5-flash-lite retired Oct 2026)
     gemini_screen_model: str = "gemini-3.5-flash-lite"
@@ -79,7 +80,8 @@ class Settings(BaseSettings):
     anthropic_screen_model: str = "claude-haiku-4-5"
     anthropic_escalate_model: str = "claude-sonnet-4-5"
     verify_min_heuristic: float = Field(default=0.32, ge=0.0, le=1.0)
-    verify_max_per_cycle: int = Field(default=10, ge=0, le=50)
+    verify_min_embedding: float = Field(default=0.25, ge=0.0, le=1.0)
+    verify_max_per_cycle: int = Field(default=20, ge=0, le=200)
     confirm_min_vlm_conf_day: float = Field(default=0.95, ge=0.5, le=1.0)
     confirm_min_vlm_conf_night: float = Field(default=0.98, ge=0.5, le=1.0)
     confirm_min_crop_dim: int = Field(default=56, ge=16, le=512)
