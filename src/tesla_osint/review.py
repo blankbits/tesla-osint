@@ -275,3 +275,435 @@ def generate_review_html(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(page, encoding="utf-8")
     return len(candidates)
+
+
+AL_BUCKET_META: dict[str, tuple[str, str]] = {
+    "NIGHT_GLARE_HIT": ("NIGHT / GLARE HIT", "al-night"),
+    "BORDERLINE_REVIEW": ("BORDERLINE REVIEW", "al-border"),
+    "MODEL_DISAGREEMENT": ("MODEL DISAGREEMENT", "al-qbc"),
+    "HARD_NEG_CHECK": ("HARD NEG CHECK", "al-neg"),
+}
+
+
+def select_active_learning_candidates(
+    store: StateStore,
+    *,
+    night_limit: int = 40,
+    borderline_limit: int = 24,
+    qbc_limit: int = 16,
+    hard_neg_limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Select an informative, deduplicated batch of unlabeled candidates across 4 AL buckets."""
+    rows = store._conn.execute(
+        """
+        SELECT c.*, f.captured_at, f.width AS frame_width, f.height AS frame_height,
+               f.mean_luma, f.is_daytime, f.local_path AS frame_path
+        FROM candidates c
+        JOIN frames f ON f.frame_id = c.frame_id
+        WHERE c.human_label IS NULL
+          AND c.vlm_verdict IS NOT NULL
+          AND c.vlm_verdict != 'missing_asset'
+        """
+    ).fetchall()
+    all_rows = [dict(r) for r in rows]
+
+    labeled_pos_cams = {
+        str(r[0])
+        for r in store._conn.execute(
+            "SELECT DISTINCT camera_id FROM candidates WHERE human_label = 'tesla_cybercab'"
+        ).fetchall()
+    }
+
+    def _quality(r: dict[str, Any]) -> str:
+        raw = r.get("vlm_json")
+        if not raw:
+            return "unknown"
+        try:
+            return str(json.loads(raw).get("image_quality") or "unknown")
+        except ValueError:
+            return "unknown"
+
+    seen: set[str] = set()
+    selected: list[dict[str, Any]] = []
+
+    def _take(item: dict[str, Any], bucket: str, reason: str) -> None:
+        cid = str(item["candidate_id"])
+        if cid in seen:
+            return
+        seen.add(cid)
+        enriched = dict(item)
+        enriched["al_bucket"] = bucket
+        enriched["al_reason"] = reason
+        selected.append(enriched)
+
+    # 1. Night / dusk / night_glare hits (newest first)
+    night_pool = [
+        r
+        for r in all_rows
+        if r.get("vlm_verdict") in {"confirmed_cybercab", "possible_needs_review"}
+        and (not bool(r.get("is_daytime", 1)) or _quality(r) == "night_glare")
+    ]
+    night_pool.sort(key=lambda r: float(r.get("captured_at") or 0.0), reverse=True)
+    for r in night_pool[:night_limit]:
+        q = _quality(r)
+        reason = "night frame" if not bool(r.get("is_daytime", 1)) else f"day frame, {q}"
+        _take(r, "NIGHT_GLARE_HIT", reason)
+
+    # 2. Borderline / blurry / small / low-confidence hits (lowest confidence first)
+    border_pool = [
+        r
+        for r in all_rows
+        if str(r["candidate_id"]) not in seen
+        and (
+            r.get("vlm_verdict") == "possible_needs_review"
+            or (
+                r.get("vlm_verdict") == "confirmed_cybercab"
+                and (
+                    float(r.get("vlm_confidence") or 0.0) < 0.95
+                    or _quality(r) in {"blurry", "occluded"}
+                    or min(int(r.get("crop_width") or 0), int(r.get("crop_height") or 0)) < 56
+                )
+            )
+        )
+    ]
+    border_pool.sort(key=lambda r: float(r.get("vlm_confidence") or 0.0))
+    for r in border_pool[:borderline_limit]:
+        q = _quality(r)
+        vc = float(r.get("vlm_confidence") or 0.0)
+        _take(r, "BORDERLINE_REVIEW", f"vlm={vc:.2f}, q={q}")
+
+    # 3. Model disagreement (QBC) on daytime clear confirmed hits across unseen cameras
+    qbc_pool = [
+        r
+        for r in all_rows
+        if str(r["candidate_id"]) not in seen
+        and r.get("vlm_verdict") == "confirmed_cybercab"
+        and bool(r.get("is_daytime", 1))
+        and _quality(r) == "clear"
+    ]
+    qbc_pool.sort(
+        key=lambda r: (
+            0 if r.get("embedding_score") is not None else 1,
+            float(r["embedding_score"]) if r.get("embedding_score") is not None else 1.0,
+            0 if str(r.get("camera_id")) not in labeled_pos_cams else 1,
+            float(r.get("vlm_confidence") or 1.0),
+        )
+    )
+    cam_taken: dict[str, int] = {}
+    for r in qbc_pool:
+        if sum(1 for s in selected if s["al_bucket"] == "MODEL_DISAGREEMENT") >= qbc_limit:
+            break
+        cam_id = str(r.get("camera_id"))
+        if cam_taken.get(cam_id, 0) >= 2:
+            continue
+        cam_taken[cam_id] = cam_taken.get(cam_id, 0) + 1
+        emb = r.get("embedding_score")
+        unseen = "unseen cam" if cam_id not in labeled_pos_cams else "seen cam"
+        reason = (
+            f"DINOv2={float(emb):.2f} vs VLM hit · {unseen}"
+            if emb is not None
+            else f"clear hit · {unseen}"
+        )
+        _take(r, "MODEL_DISAGREEMENT", reason)
+
+    # 4. Hard negative check (50% night, 50% day highest heuristic / embedding)
+    half_neg = hard_neg_limit // 2
+    night_neg_pool = [
+        r
+        for r in all_rows
+        if str(r["candidate_id"]) not in seen
+        and r.get("vlm_verdict") == "not_cybercab"
+        and not bool(r.get("is_daytime", 1))
+    ]
+    night_neg_pool.sort(key=lambda r: float(r.get("heuristic_score") or 0.0), reverse=True)
+    for r in night_neg_pool[:half_neg]:
+        _take(r, "HARD_NEG_CHECK", f"night not_cybercab h={float(r['heuristic_score']):.2f}")
+
+    day_neg_rem = hard_neg_limit - sum(1 for s in selected if s["al_bucket"] == "HARD_NEG_CHECK")
+    day_neg_pool = [
+        r
+        for r in all_rows
+        if str(r["candidate_id"]) not in seen
+        and r.get("vlm_verdict") == "not_cybercab"
+        and bool(r.get("is_daytime", 1))
+    ]
+    day_neg_pool.sort(
+        key=lambda r: (
+            float(r["embedding_score"])
+            if r.get("embedding_score") is not None
+            else float(r.get("heuristic_score") or 0.0)
+        ),
+        reverse=True,
+    )
+    for r in day_neg_pool[:day_neg_rem]:
+        emb = r.get("embedding_score")
+        reason = (
+            f"day not_cybercab DINOv2={float(emb):.2f}"
+            if emb is not None
+            else f"day not_cybercab h={float(r['heuristic_score']):.2f}"
+        )
+        _take(r, "HARD_NEG_CHECK", reason)
+
+    return selected
+
+
+def generate_active_learning_html(
+    store: StateStore,
+    output_path: Path,
+    *,
+    cameras: list[CameraRecord] | None = None,
+    candidates: list[dict[str, Any]] | None = None,
+    gcs_bucket: str | None = None,
+    title: str = "tesla-osint — Active Learning + Evening Batch",
+    storage_key: str = "tesla_osint_labels_batch2_v1",
+) -> dict[str, Any]:
+    """Build a self-contained HTML labeling gallery tagged by active-learning bucket."""
+    cam_map = {c.camera_id: c.location_name for c in (cameras or [])}
+    selected = (
+        select_active_learning_candidates(store) if candidates is None else list(candidates)
+    )
+
+    if gcs_bucket and selected:
+        missing_items: list[tuple[str, Path]] = []
+        for cand in selected:
+            cid_raw = str(cand["candidate_id"])
+            crop_p = Path(str(cand["crop_path"]))
+            if not crop_p.exists():
+                missing_items.append((f"crops/{cid_raw}.jpg", crop_p))
+            ctx_str = cand.get("context_path")
+            if ctx_str and not Path(str(ctx_str)).exists():
+                missing_items.append((f"context/{cid_raw}.jpg", Path(str(ctx_str))))
+        if missing_items:
+            download_batch_if_configured(gcs_bucket, missing_items)
+
+    bucket_counts: dict[str, int] = {}
+    cards_html: list[str] = []
+    for cand in selected:
+        cid_raw = str(cand["candidate_id"])
+        cid = html.escape(cid_raw)
+        bucket = str(cand.get("al_bucket") or "BORDERLINE_REVIEW")
+        bucket_counts[bucket] = bucket_counts.get(bucket, 0) + 1
+        bucket_label, bucket_cls = AL_BUCKET_META.get(bucket, (bucket, "al-border"))
+        al_reason = html.escape(str(cand.get("al_reason") or ""))
+
+        cam_id = str(cand["camera_id"])
+        loc_name = html.escape(cam_map.get(cam_id, f"Camera {cam_id}"))
+        ts = datetime.fromtimestamp(float(cand["captured_at"]), tz=UTC).strftime(
+            "%Y-%m-%d %H:%M:%S UTC"
+        )
+        h_score = float(cand["heuristic_score"])
+        y_conf = float(cand["yolo_conf"])
+        emb_score = cand.get("embedding_score")
+        emb_str = f"{float(emb_score):.3f}" if emb_score is not None else "—"
+        verdict = html.escape(str(cand.get("vlm_verdict") or "unverified"))
+        v_conf = cand.get("vlm_confidence")
+        v_conf_str = f"{float(v_conf):.2f}" if v_conf is not None else "—"
+        day_label = "DAY" if cand.get("is_daytime") else "NIGHT"
+        crop_uri = _img_data_uri(cand.get("crop_path"))
+        ctx_uri = _img_data_uri(cand.get("context_path"))
+
+        vlm_note = ""
+        demoted = ""
+        if cand.get("vlm_json"):
+            try:
+                vj = json.loads(cand["vlm_json"])
+                if vj.get("confuser_check"):
+                    vlm_note = html.escape(str(vj["confuser_check"]))
+                if vj.get("demoted_reason"):
+                    demoted = f" · gate:{html.escape(str(vj['demoted_reason']))}"
+            except ValueError:
+                pass
+
+        badge_cls = (
+            "badge-pos"
+            if verdict == "confirmed_cybercab"
+            else ("badge-warn" if verdict == "possible_needs_review" else "badge-muted")
+        )
+        ctx_block = (
+            f'<img class="ctx" src="{ctx_uri}" alt="context {cid}" />'
+            if ctx_uri
+            else '<div class="missing">No context</div>'
+        )
+        crop_block = (
+            f'<img class="crop" src="{crop_uri}" alt="crop {cid}" />'
+            if crop_uri
+            else '<div class="missing">Missing crop</div>'
+        )
+        vlm_block = f'<div class="vlm-note"><b>VLM:</b> {vlm_note}</div>' if vlm_note else ""
+        btns = "".join(
+            f'<button type="button" class="lbl-btn lbl-{cls}" '
+            f'data-cid="{cid}" data-label="{cls}">{label}</button>'
+            for cls, label in LABEL_CLASSES
+        )
+        cards_html.append(
+            f"""
+            <article class="card" data-cid="{cid}" data-bucket="{html.escape(bucket)}">
+              <div class="bucket-bar {bucket_cls}">
+                <span>{bucket_label}</span>
+                <span class="bucket-reason">{al_reason}{demoted}</span>
+              </div>
+              <div class="media">
+                {crop_block}
+                {ctx_block}
+              </div>
+              <div class="meta">
+                <div class="title">
+                  <strong>Cam {html.escape(cam_id)}</strong> — {loc_name}
+                  <span class="badge {badge_cls}">{verdict} ({v_conf_str})</span>
+                </div>
+                <div class="sub">{ts} · {day_label} · {cand['crop_width']}×{cand['crop_height']}px</div>
+                <div class="scores">
+                  <span>Heuristic: <b>{h_score:.3f}</b></span>
+                  <span>YOLO: <b>{y_conf:.2f}</b></span>
+                  <span>DINOv2: <b>{emb_str}</b></span>
+                </div>
+                {vlm_block}
+                <div class="label-row">{btns}</div>
+                <div class="id">{cid}</div>
+              </div>
+            </article>
+            """
+        )
+
+    bucket_pills = "".join(
+        f'<span class="pill">{html.escape(AL_BUCKET_META.get(k, (k, ""))[0])}: <b>{v}</b></span>'
+        for k, v in bucket_counts.items()
+    )
+    body = "\n".join(cards_html) if cards_html else "<p>No active-learning candidates found.</p>"
+    classes_json = json.dumps([c for c, _ in LABEL_CLASSES])
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>{html.escape(title)} ({len(selected)} candidates)</title>
+  <style>
+    body {{ font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 0 24px 32px; background: #0f172a; color: #e2e8f0; }}
+    .toolbar {{ position: sticky; top: 0; z-index: 10; background: #0b1220; border-bottom: 1px solid #334155; padding: 12px 0; margin-bottom: 18px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }}
+    .toolbar h1 {{ margin: 0; font-size: 18px; }}
+    .toolbar-sub {{ color: #94a3b8; font-size: 12px; }}
+    .counts {{ display: flex; gap: 6px; flex-wrap: wrap; font-size: 11px; }}
+    .pill {{ background: #1e293b; border: 1px solid #334155; border-radius: 999px; padding: 3px 9px; }}
+    .actions {{ display: flex; gap: 8px; }}
+    .act-btn {{ background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 7px 12px; font-size: 12px; font-weight: 600; cursor: pointer; }}
+    .act-btn.secondary {{ background: #334155; color: #e2e8f0; }}
+    .grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(520px, 1fr)); gap: 16px; }}
+    .card {{ background: #1e293b; border: 2px solid #334155; border-radius: 10px; overflow: hidden; }}
+    .card.labeled-tesla_cybercab {{ border-color: #22c55e; }}
+    .card.labeled-tesla_other {{ border-color: #38bdf8; }}
+    .card.labeled-waymo {{ border-color: #a855f7; }}
+    .card.labeled-hard_negative {{ border-color: #f97316; }}
+    .card.labeled-unidentifiable {{ border-color: #64748b; }}
+    .bucket-bar {{ display: flex; justify-content: space-between; gap: 8px; padding: 5px 12px; font-size: 11px; font-weight: 700; letter-spacing: 0.02em; }}
+    .bucket-reason {{ font-weight: 400; opacity: 0.9; }}
+    .al-night {{ background: #312e81; color: #e0e7ff; }}
+    .al-border {{ background: #78350f; color: #fef3c7; }}
+    .al-qbc {{ background: #0c4a6e; color: #e0f2fe; }}
+    .al-neg {{ background: #7c2d12; color: #ffedd5; }}
+    .media {{ display: grid; grid-template-columns: 180px 1fr; gap: 8px; padding: 10px; background: #0b1220; align-items: center; }}
+    .crop {{ width: 100%; height: 150px; object-fit: contain; background: #020617; border-radius: 6px; }}
+    .ctx {{ width: 100%; height: 150px; object-fit: cover; border-radius: 6px; }}
+    .missing {{ height: 150px; display: flex; align-items: center; justify-content: center; background: #020617; color: #64748b; font-size: 12px; border-radius: 6px; }}
+    .meta {{ padding: 10px 14px 12px; font-size: 13px; }}
+    .title {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px; flex-wrap: wrap; }}
+    .sub {{ color: #94a3b8; font-size: 12px; margin-bottom: 8px; }}
+    .scores {{ display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; color: #cbd5e1; }}
+    .vlm-note {{ margin-top: 6px; font-size: 12px; color: #fde68a; background: #1c1917; padding: 6px 8px; border-radius: 6px; }}
+    .label-row {{ display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }}
+    .lbl-btn {{ background: #0f172a; color: #cbd5e1; border: 1px solid #475569; border-radius: 6px; padding: 5px 9px; font-size: 11px; font-weight: 600; cursor: pointer; }}
+    .lbl-btn.active.lbl-tesla_cybercab {{ background: #166534; color: #dcfce7; border-color: #22c55e; }}
+    .lbl-btn.active.lbl-tesla_other {{ background: #075985; color: #e0f2fe; border-color: #38bdf8; }}
+    .lbl-btn.active.lbl-waymo {{ background: #581c87; color: #f3e8ff; border-color: #a855f7; }}
+    .lbl-btn.active.lbl-hard_negative {{ background: #9a3412; color: #ffedd5; border-color: #f97316; }}
+    .lbl-btn.active.lbl-unidentifiable {{ background: #475569; color: #f1f5f9; border-color: #94a3b8; }}
+    .id {{ margin-top: 8px; font-family: ui-monospace, monospace; font-size: 11px; color: #64748b; }}
+    .badge {{ padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }}
+    .badge-pos {{ background: #166534; color: #dcfce7; }}
+    .badge-warn {{ background: #92400e; color: #fef3c7; }}
+    .badge-muted {{ background: #334155; color: #cbd5e1; }}
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <div>
+      <h1>{html.escape(title)} ({len(selected)} cards)</h1>
+      <div class="toolbar-sub">Active learning + evening review · Source: City of Austin Open Data (Austin Transportation &amp; Public Works Department).</div>
+      <div class="counts" style="margin-top:6px;">{bucket_pills}</div>
+    </div>
+    <div class="counts" id="counts"></div>
+    <div class="actions">
+      <button type="button" class="act-btn secondary" id="clearBtn">Clear Local</button>
+      <button type="button" class="act-btn" id="downloadBtn">Download labels.json</button>
+    </div>
+  </div>
+  <main class="grid">
+    {body}
+  </main>
+  <script>
+    const STORAGE_KEY = {json.dumps(storage_key)};
+    const CLASSES = {classes_json};
+    let labels = {{}};
+    try {{
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{{}}");
+      labels = Object.assign({{}}, saved);
+    }} catch (_e) {{}}
+
+    function save() {{
+      try {{ localStorage.setItem(STORAGE_KEY, JSON.stringify(labels)); }} catch (_e) {{}}
+    }}
+
+    function render() {{
+      const tally = {{}};
+      CLASSES.forEach(c => tally[c] = 0);
+      Object.values(labels).forEach(v => {{ if (tally[v] !== undefined) tally[v]++; }});
+      const done = Object.keys(labels).length;
+      document.getElementById("counts").innerHTML =
+        `<span class="pill">labeled: <b>${{done}}/{len(selected)}</b></span>` +
+        CLASSES.map(c => `<span class="pill">${{c}}: <b>${{tally[c]}}</b></span>`).join("");
+
+      document.querySelectorAll(".card").forEach(card => {{
+        const cid = card.dataset.cid;
+        const chosen = labels[cid];
+        CLASSES.forEach(c => card.classList.toggle("labeled-" + c, chosen === c));
+        card.querySelectorAll(".lbl-btn").forEach(btn => {{
+          btn.classList.toggle("active", btn.dataset.label === chosen);
+        }});
+      }});
+    }}
+
+    document.querySelectorAll(".lbl-btn").forEach(btn => {{
+      btn.addEventListener("click", () => {{
+        const cid = btn.dataset.cid;
+        const lbl = btn.dataset.label;
+        if (labels[cid] === lbl) {{ delete labels[cid]; }} else {{ labels[cid] = lbl; }}
+        save();
+        render();
+      }});
+    }});
+
+    document.getElementById("downloadBtn").addEventListener("click", () => {{
+      const blob = new Blob([JSON.stringify(labels, null, 2) + "\\n"], {{ type: "application/json" }});
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "labels.json";
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }});
+
+    document.getElementById("clearBtn").addEventListener("click", () => {{
+      labels = {{}};
+      save();
+      render();
+    }});
+
+    render();
+  </script>
+</body>
+</html>
+"""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(page, encoding="utf-8")
+    return {
+        "total": len(selected),
+        "buckets": bucket_counts,
+        "candidate_ids": [str(c["candidate_id"]) for c in selected],
+    }

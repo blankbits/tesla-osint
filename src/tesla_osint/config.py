@@ -77,8 +77,12 @@ class Settings(BaseSettings):
     gemini_escalate_model: str = "gemini-3.8-flash"
     anthropic_screen_model: str = "claude-haiku-4-5"
     anthropic_escalate_model: str = "claude-sonnet-4-5"
-    verify_min_heuristic: float = Field(default=0.28, ge=0.0, le=1.0)
+    verify_min_heuristic: float = Field(default=0.32, ge=0.0, le=1.0)
     verify_max_per_cycle: int = Field(default=10, ge=0, le=50)
+    confirm_min_vlm_conf_day: float = Field(default=0.95, ge=0.5, le=1.0)
+    confirm_min_vlm_conf_night: float = Field(default=0.98, ge=0.5, le=1.0)
+    confirm_min_crop_dim: int = Field(default=56, ge=16, le=512)
+    confirm_escalate_gemini: bool = True
 
     @model_validator(mode="after")
     def _validate_jitter(self) -> Settings:

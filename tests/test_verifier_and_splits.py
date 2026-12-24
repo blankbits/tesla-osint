@@ -182,3 +182,168 @@ def test_real_exemplars_loaded_and_labeled() -> None:
     assert "CONFIRMED Tesla Cybercab" in format_exemplar_label("cybercab_01_rear_high_cam565")
     assert "CONFIRMED Tesla Cybercab" in format_exemplar_label("cybercab_04_night_front_right")
     assert "NOT a Cybercab" in format_exemplar_label("neg_01_warm_suv_cam380")
+
+
+def test_confirmation_gate_demotes_low_conf_blurry_small_and_night_glare() -> None:
+    from tesla_osint.config import Settings
+    from tesla_osint.verifier import VerificationResult, apply_confirmation_gate
+
+    settings = Settings()
+
+    def _vr(quality: str, conf: float) -> VerificationResult:
+        return VerificationResult(
+            observed_cues=["gold paint"],
+            confuser_check="checked",
+            image_quality=quality,  # type: ignore[arg-type]
+            verdict="confirmed_cybercab",
+            confidence=conf,
+        )
+
+    # 1. Clear day 0.96 -> confirmed
+    v, p = apply_confirmation_gate(_vr("clear", 0.96), {"crop_width": 120, "crop_height": 90, "is_daytime": 1}, settings)
+    assert v == "confirmed_cybercab"
+    assert "demoted_reason" not in p
+
+    # 2. Clear day 0.91 -> demoted
+    v, p = apply_confirmation_gate(_vr("clear", 0.91), {"crop_width": 120, "crop_height": 90, "is_daytime": 1}, settings)
+    assert v == "possible_needs_review"
+    assert p["demoted_reason"] == "day_conf_below_threshold"
+
+    # 3. Blurry day 0.99 -> demoted
+    v, p = apply_confirmation_gate(_vr("blurry", 0.99), {"crop_width": 120, "crop_height": 90, "is_daytime": 1}, settings)
+    assert v == "possible_needs_review"
+    assert p["demoted_reason"] == "quality_blurry"
+
+    # 4. Small 48x48 crop -> demoted
+    v, p = apply_confirmation_gate(_vr("clear", 0.99), {"crop_width": 48, "crop_height": 48, "is_daytime": 1}, settings)
+    assert v == "possible_needs_review"
+    assert p["demoted_reason"] == "small_crop"
+
+    # 5. night_glare 0.95 -> demoted
+    v, p = apply_confirmation_gate(_vr("night_glare", 0.95), {"crop_width": 120, "crop_height": 90, "is_daytime": 0}, settings)
+    assert v == "possible_needs_review"
+    assert p["demoted_reason"] == "night_conf_below_threshold"
+
+    # 6. night_glare 0.99 -> confirmed
+    v, _ = apply_confirmation_gate(_vr("night_glare", 0.99), {"crop_width": 120, "crop_height": 90, "is_daytime": 0}, settings)
+    assert v == "confirmed_cybercab"
+
+
+def test_regate_unlabeled_hits_preserves_human_labels_and_demotes_noisy(tmp_path: Path) -> None:
+    from tesla_osint.config import Settings
+    from tesla_osint.storage import StateStore
+    from tesla_osint.verifier import regate_unlabeled_hits
+
+    settings = Settings(data_dir=tmp_path)
+    with StateStore(settings.db_path) as store:
+        store.insert_frame(
+            frame_id="f1",
+            camera_id="1",
+            captured_at=1700000000.0,
+            last_modified=None,
+            sha256="h1",
+            width=1920,
+            height=1080,
+            mean_luma=120.0,
+            is_daytime=True,
+            local_path=str(tmp_path / "f1.jpg"),
+        )
+        for cid, q, conf, hlbl in [
+            ("c_human", "blurry", 0.85, "tesla_cybercab"),
+            ("c_noisy", "blurry", 0.98, None),
+            ("c_low", "clear", 0.90, None),
+            ("c_keep", "clear", 0.99, None),
+        ]:
+            store.insert_candidate(
+                candidate_id=cid,
+                frame_id="f1",
+                camera_id="1",
+                bbox=[0, 0, 100, 80],
+                crop_width=100,
+                crop_height=80,
+                yolo_conf=0.9,
+                heuristic_score=0.6,
+                heuristic_details={},
+                crop_path=str(tmp_path / f"{cid}.jpg"),
+            )
+            store.update_candidate_vlm(
+                candidate_id=cid,
+                verdict="confirmed_cybercab",
+                confidence=conf,
+                payload={
+                    "observed_cues": ["gold"],
+                    "confuser_check": "ok",
+                    "image_quality": q,
+                    "verdict": "confirmed_cybercab",
+                    "confidence": conf,
+                },
+            )
+            if hlbl:
+                store.update_candidate_human_labels({cid: hlbl})
+
+        summary = regate_unlabeled_hits(store, settings)
+        assert summary["checked"] == 3
+        assert summary["kept_confirmed"] == 1
+        assert summary["demoted_to_review"] == 2
+
+        rows = {
+            r[0]: r[1]
+            for r in store._conn.execute("SELECT candidate_id, vlm_verdict FROM candidates").fetchall()
+        }
+        assert rows["c_human"] == "confirmed_cybercab"
+        assert rows["c_noisy"] == "possible_needs_review"
+        assert rows["c_low"] == "possible_needs_review"
+        assert rows["c_keep"] == "confirmed_cybercab"
+
+
+def test_active_learning_selection_and_html(tmp_path: Path) -> None:
+    from tesla_osint.review import generate_active_learning_html, select_active_learning_candidates
+    from tesla_osint.storage import StateStore
+
+    crop_p = tmp_path / "crop.jpg"
+    ctx_p = tmp_path / "ctx.jpg"
+    Image.new("RGB", (100, 80), color=(190, 165, 110)).save(crop_p, format="JPEG")
+    Image.new("RGB", (160, 90), color=(60, 60, 65)).save(ctx_p, format="JPEG")
+
+    with StateStore(tmp_path / "al.db") as store:
+        store.insert_frame(
+            frame_id="f_night", camera_id="10", captured_at=1700001000.0,
+            last_modified=None, sha256="n1", width=1920, height=1080,
+            mean_luma=30.0, is_daytime=False, local_path=str(ctx_p),
+        )
+        store.insert_frame(
+            frame_id="f_day", camera_id="20", captured_at=1700000500.0,
+            last_modified=None, sha256="d1", width=1920, height=1080,
+            mean_luma=130.0, is_daytime=True, local_path=str(ctx_p),
+        )
+        specs = [
+            ("c_night_hit", "f_night", "10", "confirmed_cybercab", 0.92, "night_glare", 0.7),
+            ("c_border", "f_day", "20", "possible_needs_review", 0.71, "blurry", 0.5),
+            ("c_qbc", "f_day", "20", "confirmed_cybercab", 0.99, "clear", 0.65),
+            ("c_neg", "f_night", "10", "not_cybercab", 0.95, "night_glare", 0.55),
+        ]
+        for cid, fid, cam, verdict, conf, q, hs in specs:
+            store.insert_candidate(
+                candidate_id=cid, frame_id=fid, camera_id=cam, bbox=[0, 0, 100, 80],
+                crop_width=100, crop_height=80, yolo_conf=0.88, heuristic_score=hs,
+                heuristic_details={}, crop_path=str(crop_p), context_path=str(ctx_p),
+            )
+            store.update_candidate_vlm(
+                candidate_id=cid, verdict=verdict, confidence=conf,
+                payload={"observed_cues": [], "confuser_check": "x", "image_quality": q, "verdict": verdict, "confidence": conf},
+            )
+
+        selected = select_active_learning_candidates(store)
+        buckets = {r["candidate_id"]: r["al_bucket"] for r in selected}
+        assert buckets["c_night_hit"] == "NIGHT_GLARE_HIT"
+        assert buckets["c_border"] == "BORDERLINE_REVIEW"
+        assert buckets["c_qbc"] == "MODEL_DISAGREEMENT"
+        assert buckets["c_neg"] == "HARD_NEG_CHECK"
+
+        out_html = tmp_path / "al.html"
+        meta = generate_active_learning_html(store, out_html, candidates=selected)
+        assert meta["total"] == 4
+        text = out_html.read_text(encoding="utf-8")
+        assert "Download labels.json" in text
+        assert "NIGHT / GLARE HIT" in text
+        assert "MODEL DISAGREEMENT" in text

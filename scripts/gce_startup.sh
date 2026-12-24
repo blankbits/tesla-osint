@@ -51,7 +51,7 @@ docker run -d \
   --raw-retention-hours 24 \
   --raw-downsample-rate 0.02 \
   --verify \
-  --verify-min-heuristic 0.30 \
+  --verify-min-heuristic 0.32 \
   --max-verify 20 \
   --review-every-cycles 6 \
   --retention-every-cycles 12

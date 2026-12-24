@@ -22,6 +22,9 @@ from tesla_osint.storage import (
 
 SYSTEM_PROMPT = """You are an expert vehicle analyst inspecting low-resolution public traffic camera crops from Austin, Texas to detect the 2026 Tesla Cybercab (purpose-built 2-seat autonomous robotaxi).
 
+Base-rate rule:
+- In this Austin CCTV feed, >98% of candidates are NOT Cybercabs. Default to skepticism; require clear positive evidence rather than merely ruling out one confuser.
+
 Positive visual cues for Tesla Cybercab:
 - Compact 2-seat teardrop/fastback proportions (visibly shorter than a Model 3 or Model Y).
 - Signature metallic gold/champagne paint paired with large solid gold/champagne aero wheel covers.
@@ -30,21 +33,34 @@ Positive visual cues for Tesla Cybercab:
 - Narrow full-width front light bar (may glow RGB during pickup) and full-width rear light bar with split high-mount brake light.
 - NO roof LiDAR dome or sensor rack.
 
-Additional nighttime Austin CCTV cues:
-- Bright blooming full-width white/blue-white front light bar spanning the nose.
-- Vivid glowing horizontal red rear light bar plus a distinct glowing red/amber lower rear quarter side-marker light behind the rear wheel.
-- Metallic gold/champagne body panels and flat solid aero wheel covers remain recognizable under streetlamps.
+Additional nighttime / dusk Austin CCTV rules (HIGH false-positive risk):
+- Under streetlamps or dusk lighting, tinted rear windows often look solid black and ordinary silver, white, or tan sedans/SUVs look warm gold.
+- NEVER classify a nighttime, dusk, or glare-heavy vehicle as "confirmed_cybercab" solely from a horizontal red taillight bar or dark rear hatch.
+- At night, require unmistakable compact 2-seat teardrop fastback proportions AND clearly visible gold/champagne body panels or giant solid aero wheel covers.
+- If glare, darkness, blur, occlusion, or small crop size (<56px) hides those Cybercab-specific cues, return "possible_needs_review" or "unidentifiable" — NEVER "confirmed_cybercab".
 
 Common hard negatives to EXCLUDE:
 - Tesla Model Y (Juniper refresh has a light bar but is a taller 4-door SUV with rear glass and side mirrors).
 - Tesla Model 3 (4-door sedan with rear glass and side mirrors).
 - Tesla Cybertruck (large angular stainless-steel pickup).
 - Waymo Jaguar I-PACE (white SUV with prominent spinning roof LiDAR dome).
-- 2023+ Toyota Prius, Hyundai Ioniq 6, Lucid Air, Kia EV6, or sunlit silver/tan sedans.
+- Nighttime light-bar confusers: Hyundai Ioniq 6 / Elantra / Sonata, Kia EV6 / K5, Dodge Charger / Durango, Porsche / Audi / Lincoln rear light bars, and amber-lit silver/tan sedans or SUVs.
+- 2023+ Toyota Prius, Lucid Air, or sunlit beige/gold/bronze consumer cars.
 
 Always fill out observed_cues and confuser_check BEFORE deciding verdict.
 If the vehicle is too small, blurry, dark, or occluded to identify reliably, return verdict="unidentifiable".
 Respond strictly with a JSON object matching the requested schema."""
+
+ESCALATE_SYSTEM_ADDENDUM = """Adversarial second-pass review:
+A fast screener flagged this crop as a possible Tesla Cybercab. Your job is to TRY TO DISPROVE IT.
+Look carefully for:
+1. Four doors, a rear C-pillar window, or a tinted rear glass pane that only looks solid in shadow/night lighting.
+2. Ordinary sedan, hatchback, or SUV ride height / length (Model 3, Model Y Juniper, Prius, Ioniq 6, EV6, Charger, SUV).
+3. Non-gold paint (silver, gray, white, tan, beige) tinted warm by streetlights or low sun.
+4. Missing giant flat solid aero wheel covers or presence of standard spoked wheels / visible side mirrors.
+5. Glare, motion blur, occlusion, or low resolution making positive identification unreliable.
+
+Only return verdict="confirmed_cybercab" if the Cybercab identity is unmistakable even under hostile scrutiny. Otherwise return "not_cybercab", "possible_needs_review", or "unidentifiable"."""
 
 USER_PROMPT_TEMPLATE = """Inspect the candidate vehicle shown in the images.
 - Image 1: Padded crop of the candidate vehicle (camera_id={camera_id}, day={is_daytime}, yolo_conf={yolo_conf:.2f}, heuristic={heuristic_score:.2f}).
@@ -139,6 +155,7 @@ def verify_with_gemini(
     model: str | None = None,
     exemplars: list[tuple[str, Path]] | None = None,
     client: Any = None,
+    system_prompt: str = SYSTEM_PROMPT,
 ) -> VerificationResult:
     """Verify a candidate crop using Google Gemini (google-genai SDK)."""
     from google.genai import types
@@ -165,7 +182,7 @@ def verify_with_gemini(
         model=model or settings.gemini_screen_model,
         contents=contents,
         config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
+            system_instruction=system_prompt,
             response_mime_type="application/json",
             response_schema=VerificationResult,
             temperature=0.0,
@@ -267,6 +284,100 @@ def verify_dry_run(candidate: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def apply_confirmation_gate(
+    res: VerificationResult,
+    candidate: dict[str, Any],
+    settings: Settings,
+) -> tuple[str, dict[str, Any]]:
+    """Enforce strict quality, size, and confidence thresholds on confirmed_cybercab verdicts."""
+    payload = res.model_dump()
+    if res.verdict != "confirmed_cybercab":
+        return res.verdict, payload
+
+    crop_w = int(candidate.get("crop_width") or 0)
+    crop_h = int(candidate.get("crop_height") or 0)
+    reason: str | None = None
+
+    if min(crop_w, crop_h) < settings.confirm_min_crop_dim:
+        reason = "small_crop"
+    elif res.image_quality in {"blurry", "occluded"}:
+        reason = f"quality_{res.image_quality}"
+    elif not bool(candidate.get("is_daytime", 1)) or res.image_quality == "night_glare":
+        if res.confidence < settings.confirm_min_vlm_conf_night:
+            reason = "night_conf_below_threshold"
+    elif res.confidence < settings.confirm_min_vlm_conf_day:
+        reason = "day_conf_below_threshold"
+
+    if reason is not None:
+        payload["raw_verdict"] = "confirmed_cybercab"
+        payload["verdict"] = "possible_needs_review"
+        payload["demoted_reason"] = reason
+        return "possible_needs_review", payload
+
+    return "confirmed_cybercab", payload
+
+
+def regate_unlabeled_hits(store: StateStore, settings: Settings) -> dict[str, Any]:
+    """Re-apply the strict confirmation gate to existing unlabeled confirmed_cybercab rows."""
+    rows = store._conn.execute(
+        """
+        SELECT c.candidate_id, c.crop_width, c.crop_height, c.vlm_confidence, c.vlm_json,
+               f.is_daytime
+        FROM candidates c
+        JOIN frames f ON f.frame_id = c.frame_id
+        WHERE c.vlm_verdict = 'confirmed_cybercab'
+          AND c.human_label IS NULL
+        """
+    ).fetchall()
+
+    checked = 0
+    kept = 0
+    demoted = 0
+    reasons: dict[str, int] = {}
+
+    for row in rows:
+        raw_json = row["vlm_json"]
+        if not raw_json:
+            continue
+        try:
+            orig_payload = json.loads(raw_json)
+            res = VerificationResult.model_validate(orig_payload)
+        except Exception:
+            continue
+
+        checked += 1
+        cand_info = {
+            "crop_width": row["crop_width"],
+            "crop_height": row["crop_height"],
+            "is_daytime": row["is_daytime"],
+        }
+        verdict, gated_payload = apply_confirmation_gate(res, cand_info, settings)
+        if verdict == "confirmed_cybercab":
+            kept += 1
+            continue
+
+        merged = dict(orig_payload)
+        merged["raw_verdict"] = gated_payload.get("raw_verdict", "confirmed_cybercab")
+        merged["verdict"] = verdict
+        merged["demoted_reason"] = gated_payload.get("demoted_reason", "gate_failed")
+        store.update_candidate_vlm(
+            candidate_id=str(row["candidate_id"]),
+            verdict=verdict,
+            confidence=float(row["vlm_confidence"] or res.confidence),
+            payload=merged,
+        )
+        demoted += 1
+        rk = str(merged["demoted_reason"])
+        reasons[rk] = reasons.get(rk, 0) + 1
+
+    return {
+        "checked": checked,
+        "kept_confirmed": kept,
+        "demoted_to_review": demoted,
+        "reasons": reasons,
+    }
+
+
 def run_verification_batch(
     settings: Settings,
     store: StateStore,
@@ -341,7 +452,7 @@ def run_verification_batch(
 
     def _call_one(
         cand: dict[str, Any],
-    ) -> tuple[dict[str, Any], VerificationResult | None, str | None]:
+    ) -> tuple[dict[str, Any], VerificationResult | None, str | None, dict[str, Any] | None]:
         try:
             if provider == "gemini":
                 res = verify_with_gemini(
@@ -351,9 +462,49 @@ def run_verification_batch(
                 res = verify_with_anthropic(
                     cand, settings, model=model, exemplars=exemplars, client=shared_client
                 )
-            return cand, res, None
+            verdict, payload = apply_confirmation_gate(res, cand, settings)
+            final_conf = res.confidence
+
+            # Stage-3b adversarial second-pass review for Gemini confirmed hits
+            if (
+                provider == "gemini"
+                and settings.confirm_escalate_gemini
+                and verdict == "confirmed_cybercab"
+                and model is None
+            ):
+                screener_payload = dict(payload)
+                try:
+                    esc_res = verify_with_gemini(
+                        cand,
+                        settings,
+                        model=settings.gemini_escalate_model,
+                        exemplars=exemplars,
+                        client=shared_client,
+                        system_prompt=SYSTEM_PROMPT + "\n\n" + ESCALATE_SYSTEM_ADDENDUM,
+                    )
+                    esc_verdict, esc_payload = apply_confirmation_gate(esc_res, cand, settings)
+                    payload = dict(esc_payload)
+                    payload["screener"] = screener_payload
+                    payload["escalate_model"] = settings.gemini_escalate_model
+                    payload["escalate"] = esc_payload
+                    payload["verdict"] = esc_verdict
+                    verdict = esc_verdict
+                    final_conf = (
+                        min(res.confidence, esc_res.confidence)
+                        if esc_verdict == "confirmed_cybercab"
+                        else esc_res.confidence
+                    )
+                except Exception as esc_exc:
+                    payload = dict(screener_payload)
+                    payload["raw_verdict"] = "confirmed_cybercab"
+                    payload["verdict"] = "possible_needs_review"
+                    payload["demoted_reason"] = "escalate_error"
+                    payload["escalate_error"] = str(esc_exc)[:200]
+                    verdict = "possible_needs_review"
+
+            return cand, res, None, {"verdict": verdict, "confidence": final_conf, "payload": payload}
         except Exception as exc:
-            return cand, None, str(exc)
+            return cand, None, str(exc), None
 
     hit_uploads: list[tuple[str, bytes | Path, str]] = []
     hits_dir = settings.data_dir / "hits"
@@ -362,22 +513,24 @@ def run_verification_batch(
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [executor.submit(_call_one, cand) for cand in ready_candidates]
         for fut in as_completed(futures):
-            cand, res, err = fut.result()
+            cand, res, err, final_info = fut.result()
             cand_id = str(cand["candidate_id"])
-            if err is not None or res is None:
+            if err is not None or res is None or final_info is None:
                 results.append({"candidate_id": cand_id, "error": err or "unknown_error"})
                 continue
 
-            payload = res.model_dump()
+            verdict = str(final_info["verdict"])
+            confidence = float(final_info["confidence"])
+            payload = dict(final_info["payload"])
             store.update_candidate_vlm(
                 candidate_id=cand_id,
-                verdict=res.verdict,
-                confidence=res.confidence,
+                verdict=verdict,
+                confidence=confidence,
                 payload=payload,
             )
-            results.append({"candidate_id": cand_id, **payload})
+            results.append({"candidate_id": cand_id, **payload, "confidence": confidence})
 
-            if res.verdict in {"confirmed_cybercab", "possible_needs_review"}:
+            if verdict in {"confirmed_cybercab", "possible_needs_review"}:
                 hits_dir.mkdir(parents=True, exist_ok=True)
                 ts = float(cand.get("captured_at") or datetime.now(tz=UTC).timestamp())
                 dt = datetime.fromtimestamp(ts, tz=UTC)

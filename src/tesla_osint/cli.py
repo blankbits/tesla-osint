@@ -25,14 +25,18 @@ from tesla_osint.embeddings import (
 )
 from tesla_osint.poller import SlidingWindowRateLimiter, poll_once
 from tesla_osint.retention import sweep_raw_retention
-from tesla_osint.review import generate_review_html
+from tesla_osint.review import (
+    generate_active_learning_html,
+    generate_review_html,
+    select_active_learning_candidates,
+)
 from tesla_osint.storage import (
     StateStore,
     download_file_if_configured,
     upload_file_if_configured,
 )
 from tesla_osint.synthetic import generate_synthetic_dataset
-from tesla_osint.verifier import run_verification_batch
+from tesla_osint.verifier import regate_unlabeled_hits, run_verification_batch
 
 app = typer.Typer(
     name="tesla-osint",
@@ -381,6 +385,50 @@ def prune_raw_cmd(
     console.print_json(data=summary)
 
 
+@app.command("regate-hits")
+def regate_hits_cmd() -> None:
+    """Re-apply the strict confirmation gate to existing unlabeled confirmed_cybercab hits."""
+    settings = Settings()
+    with StateStore(settings.db_path) as store:
+        summary = regate_unlabeled_hits(store, settings)
+    console.print_json(data=summary)
+
+
+@app.command("review-active")
+def review_active_cmd(
+    output: Path = typer.Option(Path("data/review_batch2_active.html"), "--output"),
+    night_limit: int = typer.Option(40, "--night-limit", min=0),
+    borderline_limit: int = typer.Option(24, "--borderline-limit", min=0),
+    qbc_limit: int = typer.Option(16, "--qbc-limit", min=0),
+    hard_neg_limit: int = typer.Option(10, "--hard-neg-limit", min=0),
+    stage2_model: Path | None = typer.Option(None, "--stage2-model"),
+) -> None:
+    """Generate a self-contained active-learning + evening HTML labeling gallery."""
+    settings = Settings()
+    settings.ensure_dirs()
+    cameras = []
+    if settings.catalog_path.exists():
+        cameras, _ = load_catalog(settings.catalog_path)
+    with StateStore(settings.db_path) as store:
+        if stage2_model and stage2_model.exists():
+            score_unscored_candidates(store, stage2_model, limit=250)
+        selected = select_active_learning_candidates(
+            store,
+            night_limit=night_limit,
+            borderline_limit=borderline_limit,
+            qbc_limit=qbc_limit,
+            hard_neg_limit=hard_neg_limit,
+        )
+        summary = generate_active_learning_html(
+            store,
+            output,
+            cameras=cameras,
+            candidates=selected,
+            gcs_bucket=settings.gcs_bucket,
+        )
+    console.print_json(data={"output": str(output), "total": summary["total"], "buckets": summary["buckets"]})
+
+
 @app.command("run-cycle")
 def run_cycle_cmd(
     geofence: str | None = typer.Option(
@@ -402,7 +450,7 @@ def run_cycle_cmd(
     verify_provider: Literal["gemini", "anthropic", "dry-run"] = typer.Option(
         "gemini", "--verify-provider"
     ),
-    verify_min_heuristic: float = typer.Option(0.28, "--verify-min-heuristic", min=0.0, max=1.0),
+    verify_min_heuristic: float = typer.Option(0.32, "--verify-min-heuristic", min=0.0, max=1.0),
     max_verify: int = typer.Option(25, "--max-verify", min=0, max=50),
     exemplar_dir: Path | None = typer.Option(None, "--exemplar-dir"),
 ) -> None:
@@ -549,7 +597,7 @@ def daemon_cmd(
     verify_provider: Literal["gemini", "anthropic", "dry-run"] = typer.Option(
         "gemini", "--verify-provider"
     ),
-    verify_min_heuristic: float = typer.Option(0.30, "--verify-min-heuristic", min=0.0, max=1.0),
+    verify_min_heuristic: float = typer.Option(0.32, "--verify-min-heuristic", min=0.0, max=1.0),
     max_verify: int = typer.Option(20, "--max-verify", min=0, max=50),
     stage2_model: Path | None = typer.Option(None, "--stage2-model"),
     review_every_cycles: int = typer.Option(6, "--review-every-cycles", min=0),
@@ -601,6 +649,8 @@ def daemon_cmd(
 
     cycle_idx = 0
     with StateStore(settings.db_path) as store:
+        regate_summary = regate_unlabeled_hits(store, settings)
+        console.print(json.dumps({"event": "startup_regate", **regate_summary}), soft_wrap=True)
         while not stop_requested:
             cycle_start = time.monotonic()
             cycle_ts = int(time.time())
