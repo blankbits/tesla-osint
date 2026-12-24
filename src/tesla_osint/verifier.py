@@ -197,6 +197,7 @@ def _make_gemini_client(settings: Settings) -> Any:
 _GEMINI_CACHE_LOCK = threading.Lock()
 _GEMINI_CACHES: dict[tuple[str, str, tuple[str, ...]], tuple[str, float]] = {}
 _GEMINI_CACHE_DISABLED: set[tuple[str, str, tuple[str, ...]]] = set()
+_GEMINI_CACHE_LAST_ERROR: dict[tuple[str, str, tuple[str, ...]], str] = {}
 
 
 def _cache_key(
@@ -246,15 +247,36 @@ def _get_or_create_gemini_cache(
         cache_name = getattr(cache, "name", None)
         if not cache_name:
             with _GEMINI_CACHE_LOCK:
+                _GEMINI_CACHE_LAST_ERROR[key] = "Empty cache name returned"
                 _GEMINI_CACHE_DISABLED.add(key)
             return None
         with _GEMINI_CACHE_LOCK:
+            _GEMINI_CACHE_LAST_ERROR.pop(key, None)
             _GEMINI_CACHES[key] = (str(cache_name), time.monotonic() + float(ttl_sec))
         return str(cache_name)
-    except Exception:
+    except Exception as exc:
         with _GEMINI_CACHE_LOCK:
+            _GEMINI_CACHE_LAST_ERROR[key] = f"{type(exc).__name__}: {str(exc)[:200]}"
             _GEMINI_CACHE_DISABLED.add(key)
         return None
+
+
+def get_gemini_cache_status(
+    model_name: str,
+    system_prompt: str,
+    exemplars: list[tuple[str, Path]] | None,
+) -> dict[str, Any]:
+    """Return current context-cache state and any last error for cycle manifest telemetry."""
+    key = _cache_key(model_name, system_prompt, exemplars)
+    with _GEMINI_CACHE_LOCK:
+        cached = _GEMINI_CACHES.get(key)
+        err = _GEMINI_CACHE_LAST_ERROR.get(key)
+        disabled = key in _GEMINI_CACHE_DISABLED
+    return {
+        "active": bool(cached and (cached[1] - time.monotonic()) > 0.0),
+        "disabled": disabled,
+        "error": err,
+    }
 
 
 def _evict_gemini_cache(

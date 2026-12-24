@@ -27,9 +27,10 @@ COPY pyproject.toml README.md ./
 COPY src/ ./src/
 COPY scripts/ ./scripts/
 
-RUN pip install ".[detect,gcp,vlm]" "transformers>=4.45" && \
+RUN pip install ".[detect,gcp,vlm]" "transformers>=4.45" "openvino>=2024.4" "onnx>=1.16" && \
     mkdir -p /app/models/hf_cache && \
-    python -c "from ultralytics import YOLO; YOLO('/app/models/yolo11n.pt')" && \
+    python -c "from ultralytics import YOLO; YOLO('/app/models/yolo11n.pt').export(format='openvino', imgsz=960)" && \
+    python -c "from PIL import Image; from ultralytics import YOLO; m = YOLO('/app/models/yolo11n_openvino_model', task='detect'); m.predict(Image.new('RGB', (640, 480)), imgsz=960, verbose=False)" && \
     HF_HOME=/app/models/hf_cache python -c "from transformers import AutoImageProcessor, AutoModel; AutoImageProcessor.from_pretrained('facebook/dinov2-small'); AutoModel.from_pretrained('facebook/dinov2-small')"
 
 FROM python:3.12-slim AS runtime
@@ -37,7 +38,7 @@ FROM python:3.12-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:$PATH" \
-    TESLA_OSINT_YOLO_WEIGHTS=/app/models/yolo11n.pt \
+    TESLA_OSINT_YOLO_WEIGHTS=/app/models/yolo11n_openvino_model \
     HF_HOME=/app/models/hf_cache \
     TRANSFORMERS_OFFLINE=1
 

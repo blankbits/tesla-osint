@@ -203,6 +203,16 @@ def _frame_rel_path(camera_id: str, captured_at: float, sha256: str) -> Path:
     )
 
 
+def _stale_backoff_duration(settings: Settings) -> float:
+    """Spread stale/offline camera re-probes across cycles with symmetric jitter."""
+    jitter = (
+        random.uniform(-settings.stale_backoff_jitter_sec, settings.stale_backoff_jitter_sec)
+        if settings.stale_backoff_jitter_sec > 0
+        else 0.0
+    )
+    return max(300.0, float(settings.stale_backoff_sec) + jitter)
+
+
 async def poll_once(
     cameras: Sequence[CameraRecord],
     settings: Settings,
@@ -337,7 +347,7 @@ async def poll_once(
                 state.consecutive_placeholders = 0
                 state.consecutive_unchanged += 1
                 if state.consecutive_unchanged >= settings.stale_backoff_threshold:
-                    state.backoff_until = poll_ts + float(settings.stale_backoff_sec)
+                    state.backoff_until = poll_ts + _stale_backoff_duration(settings)
                 else:
                     state.backoff_until = None
                 store.upsert_camera_state(state)
@@ -377,7 +387,7 @@ async def poll_once(
                 stats.unchanged_hash += 1
                 state.consecutive_unchanged += 1
                 if state.consecutive_unchanged >= settings.stale_backoff_threshold:
-                    state.backoff_until = poll_ts + float(settings.stale_backoff_sec)
+                    state.backoff_until = poll_ts + _stale_backoff_duration(settings)
                 else:
                     state.backoff_until = None
                 store.upsert_camera_state(state)

@@ -577,3 +577,65 @@ def test_sweep_candidate_assets_prunes_dead_ends_only(tmp_path: Path) -> None:
         for p in (hit_c, hit_x, lbl_c, lbl_x, q_c, q_x):
             assert p.exists()
 
+
+def test_lazy_som_skips_low_heuristic_and_small_crops(tmp_path: Path) -> None:
+    from tesla_osint.detector import DetectionBox, process_unprocessed_frames
+
+    settings = Settings(data_dir=tmp_path, gcs_bucket=None)
+    settings.ensure_dirs()
+    frame_p = settings.raw_dir / "f_som.jpg"
+    # Solid champagne-gold image yields high heuristic score for large box
+    Image.new("RGB", (400, 300), color=(210, 180, 110)).save(frame_p, format="JPEG")
+
+    class _FakeDetector:
+        def detect(self, _img: Image.Image) -> list[DetectionBox]:
+            return [
+                DetectionBox(x1=10, y1=10, x2=150, y2=150, conf=0.95, class_id=2),  # big gold -> SoM
+                DetectionBox(x1=200, y1=10, x2=235, y2=45, conf=0.90, class_id=2),  # small -> no SoM
+            ]
+
+    with StateStore(settings.db_path) as store:
+        store.insert_frame(
+            frame_id="f_som",
+            camera_id="100",
+            captured_at=1000.0,
+            last_modified=None,
+            sha256="ssom",
+            width=400,
+            height=300,
+            mean_luma=150.0,
+            is_daytime=True,
+            local_path=str(frame_p),
+        )
+        # Force high som_min_crop_dim=56; second box padded (35*1.5=52px) stays < 56px
+        summary = process_unprocessed_frames(
+            settings,
+            store,
+            detector=_FakeDetector(),
+            min_heuristic_to_save=0.0,
+            som_min_heuristic=0.32,
+            som_min_crop_dim=56,
+        )
+        assert summary["candidates_saved"] == 2
+        assert summary["som_generated"] == 1
+        assert (settings.crops_dir / "f_som_det000.jpg").exists()
+        assert (settings.context_dir / "f_som_det000.jpg").exists()
+        assert (settings.crops_dir / "f_som_det001.jpg").exists()
+        assert not (settings.context_dir / "f_som_det001.jpg").exists()
+
+        rows = {
+            r["candidate_id"]: r["context_path"]
+            for r in store.get_top_candidates(limit=10, min_heuristic=0.0)
+        }
+        assert rows["f_som_det000"] is not None
+        assert rows["f_som_det001"] is None
+
+
+def test_stale_backoff_duration_jitter() -> None:
+    from tesla_osint.poller import _stale_backoff_duration
+
+    settings = Settings(stale_backoff_sec=3600, stale_backoff_jitter_sec=600)
+    samples = [_stale_backoff_duration(settings) for _ in range(50)]
+    assert all(3000.0 <= s <= 4200.0 for s in samples)
+    assert len(set(samples)) > 1
+

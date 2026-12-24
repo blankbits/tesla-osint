@@ -298,7 +298,7 @@ class VehicleDetector:
         if self._model is None:
             from ultralytics import YOLO  # Lazy optional import
 
-            self._model = YOLO(self.weights)
+            self._model = YOLO(self.weights, task="detect")
         return self._model
 
     def _predict_single(self, img: Image.Image, offset: tuple[int, int] = (0, 0)) -> list[DetectionBox]:
@@ -365,16 +365,21 @@ def process_unprocessed_frames(
     tiled: bool = False,
     weights: str | None = None,
     upload_crops: bool | None = None,
+    som_min_heuristic: float | None = None,
+    som_min_crop_dim: int | None = None,
 ) -> dict[str, int]:
     """Run Stage-1 detection + cropping + heuristic scoring on unprocessed frames."""
     settings.ensure_dirs()
     should_upload_crops = settings.upload_stage1_crops if upload_crops is None else upload_crops
+    som_h = settings.verify_min_heuristic if som_min_heuristic is None else som_min_heuristic
+    som_dim = settings.confirm_min_crop_dim if som_min_crop_dim is None else som_min_crop_dim
     frames = store.get_unprocessed_frames(limit=max_frames)
     if not frames:
         return {
             "frames_processed": 0,
             "vehicles_detected": 0,
             "candidates_saved": 0,
+            "som_generated": 0,
             "sampled_negatives": 0,
             "filtered_low_score": 0,
         }
@@ -391,6 +396,7 @@ def process_unprocessed_frames(
         "frames_processed": 0,
         "vehicles_detected": 0,
         "candidates_saved": 0,
+        "som_generated": 0,
         "sampled_negatives": 0,
         "filtered_low_score": 0,
     }
@@ -436,16 +442,22 @@ def process_unprocessed_frames(
                     continue
 
             crop_path = settings.crops_dir / f"{cand_id}.jpg"
-            ctx_path = settings.context_dir / f"{cand_id}.jpg"
             crop.save(crop_path, format="JPEG", quality=92)
 
-            label = f"cam {row['camera_id']} | h={score:.2f}"
-            ctx_img = make_som_context(img, (box.x1, box.y1, box.x2, box.y2), label=label)
-            ctx_img.save(ctx_path, format="JPEG", quality=85)
+            needs_som = score >= som_h and min(crop.size[0], crop.size[1]) >= som_dim
+            context_path_str: str | None = None
+            if needs_som:
+                ctx_path = settings.context_dir / f"{cand_id}.jpg"
+                label = f"cam {row['camera_id']} | h={score:.2f}"
+                ctx_img = make_som_context(img, (box.x1, box.y1, box.x2, box.y2), label=label)
+                ctx_img.save(ctx_path, format="JPEG", quality=85)
+                context_path_str = str(ctx_path)
+                summary["som_generated"] += 1
 
             if should_upload_crops:
                 upload_items.append((f"crops/{cand_id}.jpg", crop_path, "image/jpeg"))
-                upload_items.append((f"context/{cand_id}.jpg", ctx_path, "image/jpeg"))
+                if context_path_str is not None:
+                    upload_items.append((f"context/{cand_id}.jpg", Path(context_path_str), "image/jpeg"))
 
             store.insert_candidate(
                 candidate_id=cand_id,
@@ -458,7 +470,7 @@ def process_unprocessed_frames(
                 heuristic_score=score,
                 heuristic_details=details,
                 crop_path=str(crop_path),
-                context_path=str(ctx_path),
+                context_path=context_path_str,
             )
             summary["candidates_saved"] += 1
             if sampled_neg:

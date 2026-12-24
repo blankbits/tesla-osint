@@ -50,7 +50,9 @@ class Settings(BaseSettings):
     placeholder_backoff_sec: int = Field(default=3600, ge=300, le=86400)
     stale_backoff_threshold: int = Field(default=6, ge=2, le=100)
     stale_backoff_sec: int = Field(default=3600, ge=300, le=86400)
+    stale_backoff_jitter_sec: int = Field(default=600, ge=0, le=3600)
     min_poll_interval_sec: int = Field(default=240, ge=0, le=3600)
+    pipelined_daemon: bool = True
 
     # Storage, retention & GCP
     data_dir: Path = Path("data")
@@ -68,7 +70,7 @@ class Settings(BaseSettings):
 
     # Detection & heuristic defaults
     yolo_weights: str = "yolo11n.pt"
-    yolo_imgsz: int = Field(default=1280, ge=320, le=2560)
+    yolo_imgsz: int = Field(default=960, ge=320, le=2560)
     yolo_conf: float = Field(default=0.25, gt=0.0, le=1.0)
     crop_pad_ratio: float = Field(default=0.25, ge=0.0, le=1.0)
     min_crop_dim: int = Field(default=32, ge=8, le=512)

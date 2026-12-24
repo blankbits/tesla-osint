@@ -7,6 +7,7 @@ import json
 import signal
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -15,7 +16,13 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from tesla_osint.catalog import fetch_catalog, filter_cameras, load_catalog, save_catalog
+from tesla_osint.catalog import (
+    CameraRecord,
+    fetch_catalog,
+    filter_cameras,
+    load_catalog,
+    save_catalog,
+)
 from tesla_osint.config import GEOFENCES, Settings
 from tesla_osint.detector import VehicleDetector, process_unprocessed_frames
 from tesla_osint.embeddings import (
@@ -23,7 +30,7 @@ from tesla_osint.embeddings import (
     score_unscored_candidates,
     train_embedding_classifier,
 )
-from tesla_osint.poller import SlidingWindowRateLimiter, poll_once
+from tesla_osint.poller import PollStats, SlidingWindowRateLimiter, poll_once
 from tesla_osint.retention import sweep_candidate_assets, sweep_raw_retention
 from tesla_osint.review import (
     generate_active_learning_html,
@@ -38,7 +45,13 @@ from tesla_osint.storage import (
     upload_file_if_configured,
 )
 from tesla_osint.synthetic import generate_synthetic_dataset
-from tesla_osint.verifier import backfill_plate_boxes, regate_unlabeled_hits, run_verification_batch
+from tesla_osint.verifier import (
+    SYSTEM_PROMPT,
+    backfill_plate_boxes,
+    get_gemini_cache_status,
+    regate_unlabeled_hits,
+    run_verification_batch,
+)
 
 app = typer.Typer(
     name="tesla-osint",
@@ -627,6 +640,7 @@ def daemon_cmd(
     review_every_cycles: int = typer.Option(6, "--review-every-cycles", min=0),
     review_limit: int = typer.Option(80, "--review-limit", min=10),
     retention_every_cycles: int = typer.Option(12, "--retention-every-cycles", min=1),
+    pipelined: bool = typer.Option(True, "--pipelined/--no-pipelined"),
     exemplar_dir: Path | None = typer.Option(None, "--exemplar-dir"),
     max_cycles: int = typer.Option(0, "--max-cycles", min=0),
 ) -> None:
@@ -817,43 +831,43 @@ def daemon_cmd(
             except Exception as exc:
                 console.print(f"[yellow]Startup verify burst skipped: {exc}[/yellow]")
 
-        while not stop_requested:
-            cycle_start = time.monotonic()
-            cycle_ts = int(time.time())
-            dt = datetime.fromtimestamp(cycle_ts, tz=UTC)
-            cycle_idx += 1
+        resolved_exemplars = load_exemplars(resolved_exemplar_dir)
 
-            cameras = _load_or_sync_catalog(settings)
-            selected = filter_cameras(cameras, geofence=geofence, limit=max_cameras)
-            if not selected:
-                console.print("[yellow]No cameras matched the filter; stopping daemon.[/yellow]")
-                break
-
-            poll_stats = asyncio.run(
-                poll_once(
-                    selected,
-                    settings,
-                    store,
-                    limiter=limiter,
-                    upload_raw=upload_raw,
+        def _run_poll_phase(selected_cams: list[CameraRecord]) -> tuple[PollStats, float]:
+            t0 = time.monotonic()
+            with StateStore(settings.db_path) as poll_store:
+                p_stats = asyncio.run(
+                    poll_once(
+                        selected_cams,
+                        settings,
+                        poll_store,
+                        limiter=limiter,
+                        upload_raw=upload_raw,
+                    )
                 )
-            )
+            return p_stats, round(time.monotonic() - t0, 2)
 
-            detect_summary: dict[str, int] = {}
-            if not poll_stats.circuit_breaker_tripped and not stop_requested:
-                detect_summary = process_unprocessed_frames(
+        def _run_process_phase(
+            cycle_num: int,
+            cams_all: list[CameraRecord],
+            max_frames_limit: int,
+        ) -> tuple[dict[str, int], int, dict[str, object], dict[str, int], bool, float]:
+            t0 = time.monotonic()
+            det_summary: dict[str, int] = {}
+            if not stop_requested:
+                det_summary = process_unprocessed_frames(
                     settings,
                     store,
                     detector=detector,
-                    max_frames=max(1, len(selected)),
+                    max_frames=max_frames_limit,
                     min_heuristic_to_save=min_heuristic,
                     neg_sample_rate=neg_sample_rate,
                 )
 
-            stage2_scored = 0
+            s2_scored = 0
             if scorer is not None and stage2_limit_per_cycle > 0 and not stop_requested:
                 try:
-                    stage2_scored = score_unscored_candidates(
+                    s2_scored = score_unscored_candidates(
                         store,
                         scorer.model_path,
                         limit=stage2_limit_per_cycle,
@@ -866,7 +880,7 @@ def daemon_cmd(
                 except Exception as exc:
                     console.print(f"[yellow]Stage-2 scoring skipped: {exc}[/yellow]")
 
-            verify_summary: dict[str, object] = {
+            ver_summary: dict[str, object] = {
                 "attempted": 0,
                 "exemplars_used": exemplars_used,
                 "verdicts": {},
@@ -874,7 +888,7 @@ def daemon_cmd(
                 "errors": 0,
                 "error_samples": [],
             }
-            if verify and max_verify > 0 and not poll_stats.circuit_breaker_tripped and not stop_requested:
+            if verify and max_verify > 0 and not stop_requested:
                 v_results = run_verification_batch(
                     settings,
                     store,
@@ -894,7 +908,7 @@ def daemon_cmd(
                             err_samples.append(str(item["error"])[:240])
                     elif "verdict" in item:
                         verdict_counts[str(item["verdict"])] += 1
-                verify_summary = {
+                ver_summary = {
                     "provider": verify_provider,
                     "model": (
                         settings.gemini_screen_model
@@ -909,10 +923,16 @@ def daemon_cmd(
                     "errors": err_count,
                     "error_samples": err_samples,
                 }
+            if verify and verify_provider == "gemini":
+                ver_summary["context_cache"] = get_gemini_cache_status(
+                    settings.gemini_screen_model,
+                    SYSTEM_PROMPT,
+                    resolved_exemplars,
+                )
 
-            retention_summary: dict[str, int] = {}
-            if cycle_idx == 1 or cycle_idx % retention_every_cycles == 0:
-                retention_summary = sweep_raw_retention(
+            ret_summary: dict[str, int] = {}
+            if cycle_num == 1 or cycle_num % retention_every_cycles == 0:
+                ret_summary = sweep_raw_retention(
                     settings,
                     store,
                     retention_hours=raw_retention_hours,
@@ -925,15 +945,15 @@ def daemon_cmd(
                     min_embedding=active_min_embedding,
                     min_crop_dim=settings.confirm_min_crop_dim,
                 )
-                retention_summary.update(cand_retention)
+                ret_summary.update(cand_retention)
 
-            review_uploaded = False
-            if review_every_cycles > 0 and (cycle_idx == 1 or cycle_idx % review_every_cycles == 0):
+            rev_uploaded = False
+            if review_every_cycles > 0 and (cycle_num == 1 or cycle_num % review_every_cycles == 0):
                 try:
                     generate_review_html(
                         store,
                         settings.review_path,
-                        cameras=cameras,
+                        cameras=cams_all,
                         limit=review_limit,
                         gcs_bucket=settings.gcs_bucket,
                     )
@@ -943,17 +963,72 @@ def daemon_cmd(
                         settings.review_path,
                         content_type="text/html",
                     )
-                    review_uploaded = bool(settings.gcs_bucket)
+                    rev_uploaded = bool(settings.gcs_bucket)
                 except Exception as exc:
                     console.print(f"[yellow]Review refresh skipped: {exc}[/yellow]")
+
+            return det_summary, s2_scored, ver_summary, ret_summary, rev_uploaded, round(time.monotonic() - t0, 2)
+
+        while not stop_requested:
+            cycle_start = time.monotonic()
+            cycle_ts = int(time.time())
+            dt = datetime.fromtimestamp(cycle_ts, tz=UTC)
+            cycle_idx += 1
+
+            cameras = _load_or_sync_catalog(settings)
+            selected = filter_cameras(cameras, geofence=geofence, limit=max_cameras)
+            if not selected:
+                console.print("[yellow]No cameras matched the filter; stopping daemon.[/yellow]")
+                break
+
+            if pipelined:
+                with ThreadPoolExecutor(max_workers=1) as poll_exec:
+                    poll_future = poll_exec.submit(_run_poll_phase, selected)
+                    (
+                        detect_summary,
+                        stage2_scored,
+                        verify_summary,
+                        retention_summary,
+                        review_uploaded,
+                        proc_elapsed,
+                    ) = _run_process_phase(cycle_idx, cameras, max(1, len(selected) * 2))
+                    poll_stats, poll_elapsed = poll_future.result()
+            else:
+                poll_stats, poll_elapsed = _run_poll_phase(selected)
+                if not poll_stats.circuit_breaker_tripped and not stop_requested:
+                    (
+                        detect_summary,
+                        stage2_scored,
+                        verify_summary,
+                        retention_summary,
+                        review_uploaded,
+                        proc_elapsed,
+                    ) = _run_process_phase(cycle_idx, cameras, max(1, len(selected)))
+                else:
+                    detect_summary = {}
+                    stage2_scored = 0
+                    verify_summary = {
+                        "attempted": 0,
+                        "exemplars_used": exemplars_used,
+                        "verdicts": {},
+                        "hits": 0,
+                        "errors": 0,
+                        "error_samples": [],
+                    }
+                    retention_summary = {}
+                    review_uploaded = False
+                    proc_elapsed = 0.0
 
             elapsed_sec = round(time.monotonic() - cycle_start, 2)
             manifest = {
                 "mode": "daemon",
+                "pipelined": pipelined,
                 "cycle": cycle_idx,
                 "cycle_ts": cycle_ts,
                 "timestamp_utc": dt.isoformat(),
                 "elapsed_sec": elapsed_sec,
+                "poll_elapsed_sec": poll_elapsed,
+                "process_elapsed_sec": proc_elapsed,
                 "geofence": geofence,
                 "selected_cameras": len(selected),
                 "yolo_imgsz": yolo_imgsz,

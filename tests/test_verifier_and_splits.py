@@ -492,3 +492,48 @@ def test_verify_with_gemini_context_cache_and_fallback(tmp_path: Path) -> None:
     assert calls[1][2].system_instruction is not None
     assert len(calls[1][1]) == 4  # exemplar label + exemplar img + prompt + crop
 
+
+def test_get_gemini_cache_status_reports_active_and_error(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from tesla_osint.verifier import (
+        _GEMINI_CACHE_DISABLED,
+        _GEMINI_CACHE_LAST_ERROR,
+        _GEMINI_CACHES,
+        _get_or_create_gemini_cache,
+        get_gemini_cache_status,
+    )
+
+    ex_p = tmp_path / "cybercab_01.jpg"
+    ex_p.write_bytes(b"ex-bytes")
+    exemplars = [("cybercab_01", ex_p)]
+
+    _GEMINI_CACHES.clear()
+    _GEMINI_CACHE_DISABLED.clear()
+    _GEMINI_CACHE_LAST_ERROR.clear()
+
+    ok_client = SimpleNamespace(
+        caches=SimpleNamespace(create=lambda **_kw: SimpleNamespace(name="cache/ok-1"))
+    )
+    name = _get_or_create_gemini_cache(ok_client, "gemini-test-ok", "sys", exemplars, ttl_sec=3600)
+    assert name == "cache/ok-1"
+    st_ok = get_gemini_cache_status("gemini-test-ok", "sys", exemplars)
+    assert st_ok["active"] is True
+    assert st_ok["disabled"] is False
+    assert st_ok["error"] is None
+
+    def _boom(**_kw):
+        raise ValueError("region unsupported")
+
+    bad_client = SimpleNamespace(caches=SimpleNamespace(create=_boom))
+    bad_name = _get_or_create_gemini_cache(bad_client, "gemini-test-bad", "sys", exemplars, ttl_sec=3600)
+    assert bad_name is None
+    st_bad = get_gemini_cache_status("gemini-test-bad", "sys", exemplars)
+    assert st_bad["active"] is False
+    assert st_bad["disabled"] is True
+    assert "region unsupported" in (st_bad["error"] or "")
+
+    _GEMINI_CACHES.clear()
+    _GEMINI_CACHE_DISABLED.clear()
+    _GEMINI_CACHE_LAST_ERROR.clear()
+
