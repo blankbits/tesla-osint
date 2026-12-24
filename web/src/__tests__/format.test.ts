@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   abbreviateModel,
+  compactModelLabel,
   formatBytes,
   formatPct,
   formatScore,
@@ -27,12 +28,21 @@ describe('format helpers', () => {
     expect(humanLabelMeta('hard_negative').tone).toBe('red');
   });
 
-  it('abbreviates model names concisely', () => {
-    expect(abbreviateModel('gemini-3.5-flash-lite')).toBe('G3.5-FL');
-    expect(abbreviateModel('gemini-3.8-flash')).toBe('G3.8-F');
+  it('formats readable and compact model names', () => {
+    expect(abbreviateModel('gemini-3.5-flash-lite')).toBe('Gemini 3.5 Lite');
+    expect(abbreviateModel('gemini-3.8-flash')).toBe('Gemini 3.8 Flash');
+    expect(abbreviateModel('claude-haiku-4-5')).toBe('Claude Haiku 4.5');
+    expect(abbreviateModel('claude-sonnet-4-5')).toBe('Claude Sonnet 4.5');
     expect(abbreviateModel('yolo11n.pt')).toBe('YOLO11n');
     expect(abbreviateModel('stage2_dinov2_v1.joblib')).toBe('DINOv2');
-    expect(abbreviateModel('hsv-lab-gold-v1')).toBe('HSV/Lab');
+    expect(abbreviateModel('hsv-lab-gold-v1')).toBe('HSV/Lab Color');
     expect(abbreviateModel(null)).toBe('—');
+
+    expect(compactModelLabel('gemini-3.5-flash-lite')).toBe('Gemini 3.5');
+    expect(compactModelLabel('gemini-3.8-flash')).toBe('Gemini 3.8');
+    expect(compactModelLabel('claude-haiku-4-5')).toBe('Haiku 4.5');
+    expect(compactModelLabel('claude-sonnet-4-5')).toBe('Sonnet 4.5');
+    expect(compactModelLabel('hsv-lab-gold-v1')).toBe('Color');
+    expect(compactModelLabel('yolo11n.pt')).toBe('YOLO11n');
   });
 });

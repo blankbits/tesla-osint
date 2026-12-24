@@ -9,6 +9,7 @@ import type {
 } from '../types/osint';
 import {
   abbreviateModel,
+  compactModelLabel,
   formatBytes,
   formatNumber,
   formatPct,
@@ -237,7 +238,9 @@ export function RawDataTab({
     : -1;
 
   const detShort = abbreviateModel(summary?.models?.detector || 'yolo11n.pt');
-  const vlmShort = abbreviateModel(summary?.models?.vlmModel || 'gemini-3.5-flash-lite');
+  const vlmFull = summary?.models?.vlmModel || 'gemini-3.5-flash-lite';
+  const vlmShort = abbreviateModel(vlmFull);
+  const vlmCompact = compactModelLabel(vlmFull);
 
   const handleSankeyFilter = (next: SankeyFilterValue) => {
     if (verdict === next && subView === 'candidates' && candOffset === 0) {
@@ -269,6 +272,7 @@ export function RawDataTab({
       {/* Interactive Sankey Pipeline Visualization */}
       <PipelineSankey
         flow={summary?.pipelineFlow}
+        models={summary?.models}
         detShort={detShort}
         vlmShort={vlmShort}
         activeFilter={subView === 'candidates' ? verdict : 'all'}
@@ -358,10 +362,10 @@ export function RawDataTab({
                 }}
                 aria-label="Minimum heuristic score"
               >
-                <option value="0">HSV: All</option>
-                <option value="0.28">HSV: ≥ 0.28</option>
-                <option value="0.5">HSV: ≥ 0.50</option>
-                <option value="0.75">HSV: ≥ 0.75</option>
+                <option value="0">Color: All</option>
+                <option value="0.28">Color: ≥ 0.28</option>
+                <option value="0.5">Color: ≥ 0.50</option>
+                <option value="0.75">Color: ≥ 0.75</option>
               </select>
 
               <select
@@ -375,7 +379,7 @@ export function RawDataTab({
                 aria-label="Sort candidates"
               >
                 <option value="newest">Sort: Newest</option>
-                <option value="heuristic_desc">Sort: HSV ↓</option>
+                <option value="heuristic_desc">Sort: Color ↓</option>
                 <option value="vlm_desc">Sort: {vlmShort} ↓</option>
                 <option value="yolo_desc">Sort: {detShort} ↓</option>
               </select>
@@ -475,8 +479,8 @@ export function RawDataTab({
                 <span>TIME ({timezone})</span>
                 <span>CAMERA</span>
                 <span className="text-right">{detShort}</span>
-                <span className="text-right">HSV</span>
-                <span className="text-right">{vlmShort}</span>
+                <span className="text-right">COLOR</span>
+                <span className="text-right" title={vlmFull}>{vlmCompact}</span>
                 <span>VERDICT</span>
               </div>
 
@@ -650,9 +654,9 @@ export function RawDataTab({
                     <div className="cascade-card">
                       <div className="cc-head">
                         <span className="funnel-badge">S1</span>
-                        <span className="cc-title">YOLO11n + Gold Heuristic</span>
+                        <span className="cc-title">{detShort} + Color Heuristic</span>
                         <span className="stage-mini pass">
-                          HEUR {formatScore(activeDetail.heuristicScore, 4)}
+                          COLOR {formatScore(activeDetail.heuristicScore, 4)}
                         </span>
                       </div>
                       <div className="cc-metrics mono">
@@ -704,8 +708,8 @@ export function RawDataTab({
                       <div className="cc-head">
                         <span className="funnel-badge">S3</span>
                         <span className="cc-title">VLM Verifier</span>
-                        <span className="cc-model mono">
-                          {summary?.sync.latestCycle?.verifyModel || 'gemini-3.5-flash-lite'}
+                        <span className="cc-model mono" title={summary?.sync.latestCycle?.verifyModel || vlmFull}>
+                          {abbreviateModel(summary?.sync.latestCycle?.verifyModel || vlmFull)}
                         </span>
                         <span
                           className={`stage-mini ${

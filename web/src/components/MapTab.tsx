@@ -12,6 +12,7 @@ import type {
 } from '../types/osint';
 import {
   abbreviateModel,
+  compactModelLabel,
   formatNumber,
   formatPct,
   formatRelative,
@@ -103,7 +104,9 @@ export function MapTab({
   selectedCamRef.current = selectedCamId;
 
   const detShort = abbreviateModel(summary?.models?.detector || 'yolo11n.pt');
-  const vlmShort = abbreviateModel(summary?.models?.vlmModel || 'gemini-3.5-flash-lite');
+  const vlmFull = summary?.models?.vlmModel || 'gemini-3.5-flash-lite';
+  const vlmShort = abbreviateModel(vlmFull);
+  const vlmCompact = compactModelLabel(vlmFull);
 
   const fetchMap = useCallback(async () => {
     try {
@@ -499,7 +502,7 @@ export function MapTab({
           <div className="map-legend mono">
             {vizMode === 'pointcloud' ? (
               <>
-                <span className="legend-title">{vlmShort} CONF</span>
+                <span className="legend-title">{vlmCompact} CONF</span>
                 <span className="legend-item">
                   <span className="legend-dot" style={{ background: '#34d399' }} /> ≥98%
                 </span>
@@ -546,9 +549,9 @@ export function MapTab({
                   <span className="intersection-text">{selectedCluster.locationName}</span>
                 </div>
                 <div className="loc-meta mono">
-                  <span>{vlmShort} avg {formatPct(selectedCluster.avgVlm, 1)}</span>
+                  <span title={vlmFull}>{vlmCompact} avg {formatPct(selectedCluster.avgVlm, 1)}</span>
                   <span>·</span>
-                  <span>HSV {formatScore(selectedCluster.avgHeuristic, 2)}</span>
+                  <span>Color {formatScore(selectedCluster.avgHeuristic, 2)}</span>
                   <span>·</span>
                   <span>{detShort} {formatScore(selectedCluster.avgYolo, 2)}</span>
                 </div>
@@ -570,8 +573,8 @@ export function MapTab({
                       </button>
                       <div className="map-sighting-body">
                         <div className="badge-row">
-                          <span className={`badge badge-${vm.tone}`}>
-                            {vlmShort} {formatPct(pt.vlmConfidence, 0)}
+                          <span className={`badge badge-${vm.tone}`} title={vlmFull}>
+                            {vlmCompact} {formatPct(pt.vlmConfidence, 0)}
                           </span>
                           {hm && <span className={`badge badge-${hm.tone}`}>{hm.shortLabel}</span>}
                         </div>
@@ -624,7 +627,7 @@ export function MapTab({
                         </div>
                         <div className="hotspot-loc">{cam.locationName}</div>
                         <div className="mono text-muted xs">
-                          avg {vlmShort} {formatPct(cam.avgVlm, 0)} · {formatRelative(cam.lastSeenAt)}
+                          avg {vlmCompact} {formatPct(cam.avgVlm, 0)} · {formatRelative(cam.lastSeenAt)}
                         </div>
                       </div>
                     </button>

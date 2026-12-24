@@ -141,9 +141,9 @@ export function HelpModal({ summary, onClose }: HelpModalProps) {
           </div>
 
           <div className="help-abbrev-grid mono">
-            <span><strong>YOLO11n</strong> = {detFull}</span>
-            <span><strong>HSV/Lab</strong> = {models?.heuristic || 'hsv-lab-gold-v1'}</span>
-            <span><strong>DINOv2</strong> = {embFull}</span>
+            <span><strong>{detShort}</strong> = {detFull}</span>
+            <span><strong>HSV/Lab Color</strong> = {models?.heuristic || 'hsv-lab-gold-v1'}</span>
+            <span><strong>{embShort}</strong> = {embFull}</span>
             <span><strong>{vlmShort}</strong> = {vlmFull}</span>
           </div>
 

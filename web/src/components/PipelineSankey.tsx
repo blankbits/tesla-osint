@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import type { PipelineFlowSummary } from '../types/osint';
+import { useEffect, useMemo, useState } from 'react';
+import type { PipelineFlowSummary, SummaryPayload } from '../types/osint';
 import { formatNumber, formatPct } from '../utils/format';
 
 export type SankeyFilterValue =
@@ -12,8 +12,11 @@ export type SankeyFilterValue =
   | 'queued'
   | 'below_gate';
 
+type StageNumber = 1 | 2 | 3 | 4;
+
 interface PipelineSankeyProps {
   flow: PipelineFlowSummary | undefined;
+  models?: SummaryPayload['models'];
   detShort: string;
   vlmShort: string;
   activeFilter: string;
@@ -53,9 +56,9 @@ interface LinkGeom {
 }
 
 const W = 1120;
-const H = 344;
+const H = 352;
 const BAR_W = 14;
-const TOP_PAD = 76;
+const TOP_PAD = 80;
 const BOT_PAD = 24;
 const USABLE_H = H - TOP_PAD - BOT_PAD;
 
@@ -96,12 +99,23 @@ function makeRibbonPath(l: LinkGeom): string {
 
 export function PipelineSankey({
   flow,
+  models,
   detShort,
   vlmShort,
   activeFilter,
   onSelectFilter,
 }: PipelineSankeyProps) {
   const [hovered, setHovered] = useState<string | null>(null);
+  const [openStage, setOpenStage] = useState<StageNumber | null>(null);
+
+  useEffect(() => {
+    if (openStage === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenStage(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [openStage]);
 
   const geom = useMemo(() => {
     if (!flow) return null;
@@ -154,7 +168,7 @@ export function PipelineSankey({
       y: c2.y[1],
       h: c2.h[1],
       label: 'Filtered Out',
-      sublabel: '< 0.18 HSV',
+      sublabel: '< 0.18 color',
       count: flow.stage1FilteredOut,
       pctText: formatPct(flow.stage1FilteredOut / totalVeh, 1),
       color: '#475569',
@@ -170,7 +184,7 @@ export function PipelineSankey({
       x: colX[2],
       y: c3.y[0],
       h: c3.h[0],
-      label: `${vlmShort} Screened`,
+      label: 'VLM Screened',
       sublabel: 'dual-image VLM',
       count: flow.vlmScreened,
       pctText: formatPct(flow.vlmScreened / totalCrops, 1),
@@ -369,11 +383,31 @@ export function PipelineSankey({
       });
     });
 
-    const stageHeaders = [
-      { x: colX[0] + BAR_W / 2, title: `STAGE 1 · ${detShort}`, sub: 'vehicle detection' },
-      { x: colX[1] + BAR_W / 2, title: 'HSV/Lab FILTER', sub: 'gold/lightbar gate' },
-      { x: colX[2] + BAR_W / 2, title: `STAGE 3 · ${vlmShort}`, sub: 'queue & screening' },
-      { x: colX[3] + BAR_W / 2, title: 'OUTCOMES', sub: 'verdicts & review' },
+    const stageHeaders: { stage: StageNumber; x: number; title: string; sub: string }[] = [
+      {
+        stage: 1,
+        x: colX[0] + BAR_W / 2,
+        title: 'STAGE 1',
+        sub: `Vehicle Detection · ${detShort}`,
+      },
+      {
+        stage: 2,
+        x: colX[1] + BAR_W / 2,
+        title: 'STAGE 2',
+        sub: 'Color Filter · HSV/Lab',
+      },
+      {
+        stage: 3,
+        x: colX[2] + BAR_W / 2,
+        title: 'STAGE 3',
+        sub: `VLM Screening · ${vlmShort}`,
+      },
+      {
+        stage: 4,
+        x: colX[3] + BAR_W / 2,
+        title: 'STAGE 4',
+        sub: 'Verdicts & Human Review',
+      },
     ];
 
     return { nodes, links, stageHeaders };
@@ -381,6 +415,97 @@ export function PipelineSankey({
 
   const hoveredLink = geom?.links.find((l) => l.id === hovered) ?? null;
   const hoveredNode = geom?.nodes.find((n) => n.id === hovered) ?? null;
+
+  const detFull = models?.detector || 'yolo11n.pt';
+  const heurFull = models?.heuristic || 'hsv-lab-gold-v1';
+  const embFull = models?.embeddingModel || 'stage2_dinov2_v1.joblib';
+  const vlmFull = models?.vlmModel || 'gemini-3.5-flash-lite';
+  const exemplars = models?.exemplarsUsed ?? 7;
+
+  const stageDetails: Record<
+    StageNumber,
+    {
+      title: string;
+      models: { label: string; id: string }[];
+      stats: { label: string; value: string }[];
+      bullets: string[];
+    }
+  > = {
+    1: {
+      title: 'Vehicle Detection',
+      models: [{ label: detShort, id: detFull }],
+      stats: flow
+        ? [
+            { label: 'Frames Polled', value: formatNumber(flow.framesPolled) },
+            { label: 'Vehicles Detected', value: formatNumber(flow.vehiclesDetected) },
+            {
+              label: 'Avg per Frame',
+              value: (flow.vehiclesDetected / Math.max(1, flow.framesPolled)).toFixed(1),
+            },
+          ]
+        : [],
+      bullets: [
+        `Polls up to 210 downtown Austin DOT CCTV cameras (b4k4-adkb), skipping unavailable placeholders and duplicate frozen frames via SHA-256.`,
+        `Runs ${detShort} (${detFull}) at ${models?.detectorImgSz ?? 1280}px with confidence ≥ ${models?.detectorConf ?? 0.25} on COCO car and truck classes.`,
+        `Discards tiny bounding boxes under 32px wide/tall and extracts a 25%-padded vehicle crop plus a 1280px Set-of-Mark (SoM) intersection context image.`,
+      ],
+    },
+    2: {
+      title: 'Color & Lightbar Pre-Filter',
+      models: [{ label: 'HSV/Lab Color', id: heurFull }],
+      stats: flow
+        ? [
+            { label: 'Crops Saved', value: formatNumber(flow.candidatesSaved) },
+            { label: 'Filtered Out', value: formatNumber(flow.stage1FilteredOut) },
+            {
+              label: 'Pass Rate',
+              value: formatPct(flow.candidatesSaved / Math.max(1, flow.vehiclesDetected), 1),
+            },
+          ]
+        : [],
+      bullets: [
+        `Applies vectorized sRGB → HSV and approximate CIE L*a*b* color scoring inside the inner vehicle bounding box to catch Cybercab metallic champagne-gold paint.`,
+        `Daytime penalizes oversaturated yellow buses/taxis and checks aspect ratio; nighttime boosts horizontal front/rear lightbar and red tail-glow cues.`,
+        `Saves crops scoring ≥ 0.18 (plus a 2% random negative sample for calibration). Only crops scoring ≥ 0.28 enter the Stage 3 screening queue.`,
+      ],
+    },
+    3: {
+      title: 'Vision-Language Screening',
+      models: [
+        { label: vlmShort, id: vlmFull },
+        { label: 'DINOv2 (optional)', id: embFull },
+      ],
+      stats: flow
+        ? [
+            { label: 'VLM Screened', value: formatNumber(flow.vlmScreened) },
+            { label: 'Queued ≥ 0.28', value: formatNumber(flow.queuedForVlm) },
+            { label: 'Below Gate < 0.28', value: formatNumber(flow.belowVlmGate) },
+          ]
+        : [],
+      bullets: [
+        `Prioritizes the highest-scoring unverified crops (heuristic ≥ 0.28) each cycle for dual-image review using ${vlmShort} (${vlmFull}) at temperature 0.0.`,
+        `Sends both the tight vehicle crop and full intersection Set-of-Mark frame alongside ${exemplars} real Austin CCTV few-shot exemplars (daytime/nighttime positives + hard negatives).`,
+        `Enforces observe-then-decide JSON: lists visible cues and checks confusers (Model Y Juniper, Model 3, Cybertruck, Waymo I-PACE LiDAR dome, Prius/Ioniq 6) before emitting a verdict. Optional DINOv2 calibrated classifier (${embFull}) scores embeddings when enabled.`,
+      ],
+    },
+    4: {
+      title: 'Verdicts & Human Audit',
+      models: [{ label: 'Human Labels', id: 'labels/*.json' }],
+      stats: flow
+        ? [
+            { label: 'True Positives', value: formatNumber(flow.confirmedCybercab) },
+            { label: 'Human Review', value: formatNumber(flow.needsHumanReview) },
+            { label: 'Unidentifiable', value: formatNumber(flow.unidentifiable) },
+            { label: 'Rejected', value: formatNumber(flow.rejectedNotCybercab) },
+          ]
+        : [],
+      bullets: [
+        `True Positives: confirmed Cybercabs backed by clear visual cues (gold finish, two-seat coupe profile, solid aero wheels, no side mirrors/LiDAR dome).`,
+        `Human Review: uncertain borderline cases routed for manual inspection rather than auto-accepted or dropped.`,
+        `Unidentifiable & Rejected: separated when motion blur/occlusion blocks verification, or when the vehicle matches another model. Manual ground-truth labels (H: CYBERCAB, H: NEGATIVE, H: WAYMO) audit precision and calibrate future thresholds.`,
+      ],
+    },
+  };
 
   return (
     <div className="panel sankey-panel">
@@ -392,7 +517,7 @@ export function PipelineSankey({
               ? `${hoveredLink.label}: ${formatNumber(hoveredLink.count)} (${hoveredLink.pctOfParent})`
               : hoveredNode
                 ? `${hoveredNode.label}: ${formatNumber(hoveredNode.count)} (${hoveredNode.pctText})`
-                : 'Click any outcome or queue node to filter images below'}
+                : 'Click any outcome or queue node to filter · click ? on a stage to learn more'}
           </span>
         </div>
 
@@ -425,28 +550,66 @@ export function PipelineSankey({
             viewBox={`0 0 ${W} ${H}`}
             preserveAspectRatio="xMidYMid meet"
             role="img"
-            aria-label="Sankey diagram of vehicle detections, crop filtering, VLM screening, confirmed Cybercabs, human review, unidentifiable, and rejected candidates"
+            aria-label="Sankey diagram of Stage 1 vehicle detection, Stage 2 color filter, Stage 3 VLM screening, and Stage 4 verdicts and human review"
           >
-            {/* Column headers */}
+            {/* Standardized Stage Column Headers */}
             {geom.stageHeaders.map((sh) => (
               <g key={sh.title}>
                 <text
-                  x={sh.x}
-                  y={16}
+                  x={sh.x - 10}
+                  y={17}
                   textAnchor="middle"
-                  fill="#91a4be"
-                  fontSize="10"
+                  fill="#b8c9e0"
+                  fontSize="10.5"
                   fontWeight="700"
+                  letterSpacing="0.06em"
                   fontFamily="JetBrains Mono, ui-monospace, monospace"
                 >
                   {sh.title}
                 </text>
+                <g
+                  className="sankey-help-btn"
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`Learn how Stage ${sh.stage} works`}
+                  onClick={() => setOpenStage(sh.stage)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setOpenStage(sh.stage);
+                    }
+                  }}
+                >
+                  <title>{`How ${sh.title} works`}</title>
+                  <circle cx={sh.x + 25} cy={13.5} r={13} fill="transparent" />
+                  <circle
+                    className="sankey-help-ring"
+                    cx={sh.x + 25}
+                    cy={13.5}
+                    r={7.5}
+                    fill="#111824"
+                    stroke="#38506e"
+                    strokeWidth="1.1"
+                  />
+                  <text
+                    className="sankey-help-glyph"
+                    x={sh.x + 25}
+                    y={17}
+                    textAnchor="middle"
+                    fill="#94b0d1"
+                    fontSize="9.5"
+                    fontWeight="700"
+                    fontFamily="JetBrains Mono, ui-monospace, monospace"
+                  >
+                    ?
+                  </text>
+                </g>
                 <text
                   x={sh.x}
-                  y={28}
+                  y={32}
                   textAnchor="middle"
-                  fill="#5d708a"
-                  fontSize="9"
+                  fill="#6c819d"
+                  fontSize="9.5"
                   fontFamily="Inter, system-ui, sans-serif"
                 >
                   {sh.sub}
@@ -622,6 +785,90 @@ export function PipelineSankey({
           </svg>
         )}
       </div>
+
+      {openStage !== null && (() => {
+        const detail = stageDetails[openStage];
+        return (
+          <div
+            className="modal-backdrop"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setOpenStage(null);
+            }}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Stage ${openStage}: ${detail.title}`}
+          >
+            <div className="modal-card stage-modal-card">
+              <div className="modal-header">
+                <div className="inspector-title-wrap">
+                  <span className="funnel-badge">STAGE {openStage}</span>
+                  <span className="modal-title">{detail.title}</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  onClick={() => setOpenStage(null)}
+                  aria-label="Close stage explanation"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div className="modal-body">
+                <div className="seg-group" role="tablist" aria-label="Pipeline stages">
+                  {([1, 2, 3, 4] as StageNumber[]).map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      role="tab"
+                      aria-selected={openStage === st}
+                      className={`btn btn-xs${openStage === st ? ' btn-toggle-on' : ''}`}
+                      onClick={() => setOpenStage(st)}
+                    >
+                      Stage {st}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="stage-modal-models">
+                  {detail.models.map((m) => (
+                    <span key={m.id} className="score-pill tone-cyan mono">
+                      {m.label} <span className="text-muted">· {m.id}</span>
+                    </span>
+                  ))}
+                </div>
+
+                {detail.stats.length > 0 && (
+                  <div className="stage-modal-stats">
+                    {detail.stats.map((s) => (
+                      <div key={s.label} className="stage-stat-pill">
+                        <span className="stage-stat-val mono">{s.value}</span>
+                        <span className="stage-stat-lbl">{s.label}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <ul className="stage-bullets">
+                  {detail.bullets.map((b) => (
+                    <li key={b}>{b}</li>
+                  ))}
+                </ul>
+              </div>
+
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setOpenStage(null)}
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

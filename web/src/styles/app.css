@@ -1017,7 +1017,7 @@ select {
 
 .raw-table-header {
   display: grid;
-  grid-template-columns: 60px 112px minmax(120px, 1fr) 50px 42px 50px 82px;
+  grid-template-columns: 60px 108px minmax(110px, 1fr) 54px 46px 68px 82px;
   align-items: center;
   gap: 7px;
   padding: 8px 10px;
@@ -1027,6 +1027,7 @@ select {
   font-size: 9.5px;
   font-weight: 700;
   color: #8ea1bc;
+  white-space: nowrap;
 }
 
 .raw-table-body {
@@ -1050,7 +1051,7 @@ select {
 
 .raw-row {
   display: grid;
-  grid-template-columns: 60px 112px minmax(120px, 1fr) 50px 42px 50px 82px;
+  grid-template-columns: 60px 108px minmax(110px, 1fr) 54px 46px 68px 82px;
   align-items: center;
   gap: 4px 7px;
   width: 100%;
@@ -1879,7 +1880,76 @@ select {
   width: 100%;
   min-width: 860px;
   height: auto;
-  max-height: 355px;
+  max-height: 362px;
+}
+
+.sankey-help-btn {
+  cursor: pointer;
+  outline: none;
+}
+
+.sankey-help-ring,
+.sankey-help-glyph {
+  transition: stroke 140ms ease, fill 140ms ease;
+}
+
+.sankey-help-btn:hover .sankey-help-ring,
+.sankey-help-btn:focus-visible .sankey-help-ring {
+  fill: rgba(56, 189, 248, 0.22);
+  stroke: #38bdf8;
+}
+
+.sankey-help-btn:hover .sankey-help-glyph,
+.sankey-help-btn:focus-visible .sankey-help-glyph {
+  fill: #e0f2fe;
+}
+
+.stage-modal-card {
+  max-width: 580px;
+}
+
+.stage-modal-models {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.stage-modal-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+  gap: 8px;
+}
+
+.stage-stat-pill {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+}
+
+.stage-stat-val {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.stage-stat-lbl {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.stage-bullets {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #c7d4e6;
 }
 
 .sankey-link {

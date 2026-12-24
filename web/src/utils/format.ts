@@ -130,14 +130,25 @@ export function humanLabelMeta(label: string | null | undefined): {
 export function abbreviateModel(fullName: string | null | undefined): string {
   if (!fullName) return '—';
   const low = fullName.toLowerCase();
-  if (low.includes('gemini-3.5-flash-lite')) return 'G3.5-FL';
-  if (low.includes('gemini-3.8-flash')) return 'G3.8-F';
-  if (low.includes('claude-haiku-4-5')) return 'CH4.5';
-  if (low.includes('claude-sonnet-4-5')) return 'CS4.5';
+  if (low.includes('gemini-3.5-flash-lite')) return 'Gemini 3.5 Lite';
+  if (low.includes('gemini-3.8-flash')) return 'Gemini 3.8 Flash';
+  if (low.includes('claude-haiku-4-5')) return 'Claude Haiku 4.5';
+  if (low.includes('claude-sonnet-4-5')) return 'Claude Sonnet 4.5';
   if (low.includes('yolo11n')) return 'YOLO11n';
   if (low.includes('yolo11')) return fullName.replace(/\.pt$/i, '').toUpperCase();
   if (low.includes('dinov2')) return 'DINOv2';
   if (low.includes('siglip2')) return 'SigLIP2';
-  if (low.includes('hsv-lab')) return 'HSV/Lab';
-  return fullName.replace(/\.(pt|joblib)$/i, '').slice(0, 12);
+  if (low.includes('hsv-lab')) return 'HSV/Lab Color';
+  return fullName.replace(/\.(pt|joblib)$/i, '').slice(0, 18);
+}
+
+export function compactModelLabel(fullName: string | null | undefined): string {
+  if (!fullName) return '—';
+  const low = fullName.toLowerCase();
+  if (low.includes('gemini-3.5-flash-lite')) return 'Gemini 3.5';
+  if (low.includes('gemini-3.8-flash')) return 'Gemini 3.8';
+  if (low.includes('claude-haiku-4-5')) return 'Haiku 4.5';
+  if (low.includes('claude-sonnet-4-5')) return 'Sonnet 4.5';
+  if (low.includes('hsv-lab')) return 'Color';
+  return abbreviateModel(fullName);
 }
