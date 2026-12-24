@@ -347,3 +347,35 @@ def test_active_learning_selection_and_html(tmp_path: Path) -> None:
         assert "Download labels.json" in text
         assert "NIGHT / GLARE HIT" in text
         assert "MODEL DISAGREEMENT" in text
+
+
+def test_sanitize_plate_boxes_and_parse_compat() -> None:
+    from tesla_osint.verifier import parse_verification_json, sanitize_plate_boxes
+
+    # Valid boxes clamped cleanly; oversized / degenerate / invalid boxes rejected
+    cleaned = sanitize_plate_boxes([
+        [700, 580, 770, 680],      # valid
+        [-10, 50, 90, 140],        # clamped to y1=0
+        [100, 100, 700, 800],      # oversized (600x700) -> rejected
+        [100, 100, 102, 102],      # too small -> rejected
+        ["bad", 1, 2, 3],          # invalid -> rejected
+        [600, 200, 660, 290],      # valid (2nd box)
+        [500, 300, 560, 390],      # valid 3rd box -> capped at 2
+    ])
+    assert cleaned == [[700, 580, 770, 680], [0, 50, 90, 140]]
+
+    # Legacy JSON without plate_boxes parses with empty default
+    legacy = parse_verification_json(
+        '{"observed_cues": ["gold"], "confuser_check": "ok", "image_quality": "clear", '
+        '"verdict": "confirmed_cybercab", "confidence": 0.99}'
+    )
+    assert legacy.plate_boxes == []
+
+    # New JSON with plate_boxes parses and validates cleanly
+    with_plate = parse_verification_json(
+        '{"observed_cues": ["gold"], "confuser_check": "ok", "image_quality": "clear", '
+        '"verdict": "confirmed_cybercab", "confidence": 0.99, '
+        '"plate_boxes": [[720, 590, 790, 690], [0, 0, 900, 900]]}'
+    )
+    assert with_plate.plate_boxes == [[720, 590, 790, 690]]
+

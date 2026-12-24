@@ -37,7 +37,7 @@ from tesla_osint.storage import (
     upload_file_if_configured,
 )
 from tesla_osint.synthetic import generate_synthetic_dataset
-from tesla_osint.verifier import regate_unlabeled_hits, run_verification_batch
+from tesla_osint.verifier import backfill_plate_boxes, regate_unlabeled_hits, run_verification_batch
 
 app = typer.Typer(
     name="tesla-osint",
@@ -397,6 +397,17 @@ def regate_hits_cmd() -> None:
     console.print_json(data=summary)
 
 
+@app.command("backfill-plates")
+def backfill_plates_cmd(
+    limit: int = typer.Option(500, "--limit", min=1, max=5000),
+) -> None:
+    """Backfill tight Gemini-localized plate_boxes onto existing confirmed Cybercab sightings."""
+    settings = Settings()
+    with StateStore(settings.db_path) as store:
+        summary = backfill_plate_boxes(store, settings, limit=limit)
+    console.print_json(data=summary)
+
+
 @app.command("review-active")
 def review_active_cmd(
     output: Path = typer.Option(Path("data/review_batch2_active.html"), "--output"),
@@ -689,6 +700,25 @@ def daemon_cmd(
 
         regate_summary = regate_unlabeled_hits(store, settings)
         console.print(json.dumps({"event": "startup_regate", **regate_summary}), soft_wrap=True)
+
+        # 1b. Backfill tight license plate bounding boxes on existing confirmed Cybercabs
+        if verify and verify_provider == "gemini" and not stop_requested:
+            try:
+                pb_summary = backfill_plate_boxes(store, settings, limit=500)
+                if pb_summary.get("checked", 0) > 0:
+                    store.checkpoint()
+                    upload_file_if_configured(
+                        settings.gcs_bucket,
+                        "state/state.db",
+                        settings.db_path,
+                        content_type="application/x-sqlite3",
+                    )
+                console.print(
+                    json.dumps({"event": "startup_plate_backfill", **pb_summary}),
+                    soft_wrap=True,
+                )
+            except Exception as exc:
+                console.print(f"[yellow]Startup plate backfill skipped: {exc}[/yellow]")
 
         # 2. One-time CPU backlog scoring pass with Stage-2 model before entering main loop
         if scorer is not None and stage2_startup_backlog_limit > 0 and not stop_requested:

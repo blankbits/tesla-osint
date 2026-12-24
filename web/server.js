@@ -6,6 +6,7 @@ import { downloadObjectBuffer } from './lib/gcs.js';
 import {
   blurContextJpeg,
   blurCropJpeg,
+  extractPlateRedactionInfo,
   getOrBlurCached,
   isPublicCybercabCandidate,
 } from './lib/privacy.js';
@@ -52,7 +53,14 @@ function sendJson(res, statusCode, payload) {
   res.end(JSON.stringify(payload));
 }
 
-async function sendBlurredJpeg(res, cacheKey, objectPath, redactionHeader, transformFn, cacheSeconds = 86400) {
+async function sendBlurredJpeg(
+  res,
+  cacheKey,
+  objectPath,
+  redactionHeader,
+  transformFn,
+  { cacheSeconds = 86400, immutable = true } = {}
+) {
   try {
     const outBuf = await getOrBlurCached(cacheKey, async () => {
       const rawBuf = await downloadObjectBuffer(objectPath);
@@ -67,7 +75,7 @@ async function sendBlurredJpeg(res, cacheKey, objectPath, redactionHeader, trans
     res.writeHead(200, {
       'Content-Type': 'image/jpeg',
       'Content-Length': String(outBuf.length),
-      'Cache-Control': `public, max-age=${cacheSeconds}, immutable`,
+      'Cache-Control': `public, max-age=${cacheSeconds}${immutable ? ', immutable' : ''}`,
       'X-Privacy-Redaction': redactionHeader,
     });
     res.end(outBuf);
@@ -161,12 +169,17 @@ const server = http.createServer(async (req, res) => {
         });
         return;
       }
+      const { checked, boxes } = extractPlateRedactionInfo(cand.vlm);
+      const boxTag = checked ? JSON.stringify(boxes) : 'fb';
+      const redactHeader =
+        boxes.length > 0 ? 'plate-box-blur' : checked ? 'no-plate-visible' : 'plate-fallback-blur';
       await sendBlurredJpeg(
         res,
-        `crop:${id}`,
+        `crop:v2:${id}:${boxTag}`,
         `crops/${id}.jpg`,
-        'plate-blur',
-        (rawBuf) => blurCropJpeg(rawBuf)
+        redactHeader,
+        (rawBuf) => blurCropJpeg(rawBuf, { plateBoxes: boxes, plateChecked: checked }),
+        { cacheSeconds: checked ? 86400 : 300, immutable: checked }
       );
       return;
     }
@@ -190,13 +203,29 @@ const server = http.createServer(async (req, res) => {
         });
         return;
       }
+      const { checked, boxes } = extractPlateRedactionInfo(cand.vlm);
+      const boxTag = checked ? JSON.stringify(boxes) : 'fb';
       const otherBoxes = getFrameOtherNormBboxes(cand.frameId, cand.candidateId);
+      const redactHeader =
+        boxes.length > 0
+          ? 'spotlight-and-plate-box-blur'
+          : checked
+            ? 'spotlight-no-plate-visible'
+            : 'spotlight-and-plate-fallback-blur';
       await sendBlurredJpeg(
         res,
-        `ctx:${id}`,
+        `ctx:v2:${id}:${boxTag}`,
         `context/${id}.jpg`,
-        'spotlight-and-plate-blur',
-        (rawBuf) => blurContextJpeg(rawBuf, cand.normBbox, otherBoxes)
+        redactHeader,
+        (rawBuf) =>
+          blurContextJpeg(rawBuf, cand.normBbox, otherBoxes, {
+            plateBoxes: boxes,
+            plateChecked: checked,
+            targetBboxPx: cand.bbox,
+            frameWidth: cand.frameWidth,
+            frameHeight: cand.frameHeight,
+          }),
+        { cacheSeconds: checked ? 86400 : 300, immutable: checked }
       );
       return;
     }

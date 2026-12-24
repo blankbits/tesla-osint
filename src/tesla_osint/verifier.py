@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from tesla_osint.config import Settings
 from tesla_osint.storage import (
@@ -71,7 +71,45 @@ Return ONLY valid JSON with keys:
 - confuser_check: short comparison against Model Y Juniper, Model 3, Prius, and Waymo
 - image_quality: one of ["clear", "blurry", "occluded", "night_glare"]
 - verdict: one of ["confirmed_cybercab", "possible_needs_review", "not_cybercab", "unidentifiable"]
-- confidence: float between 0.0 and 1.0"""
+- confidence: float between 0.0 and 1.0
+- plate_boxes: list of [ymin, xmin, ymax, xmax] integer bounding boxes (0..1000 in Image 1 crop coordinates) tightly enclosing any visible front or rear license plate on the target vehicle, or [] if no license plate is visible (e.g. pure side profile)."""
+
+
+def sanitize_plate_boxes(raw_boxes: Any) -> list[list[int]]:
+    """Clamp [ymin, xmin, ymax, xmax] boxes to 0..1000 and reject degenerate or whole-car boxes."""
+    if not isinstance(raw_boxes, list):
+        return []
+    out: list[list[int]] = []
+    for box in raw_boxes:
+        if not isinstance(box, (list, tuple)) or len(box) != 4:
+            continue
+        try:
+            vals = [int(round(float(v))) for v in box]
+        except (TypeError, ValueError):
+            continue
+        y1 = max(0, min(1000, vals[0]))
+        x1 = max(0, min(1000, vals[1]))
+        y2 = max(0, min(1000, vals[2]))
+        x2 = max(0, min(1000, vals[3]))
+        bw = x2 - x1
+        bh = y2 - y1
+        if bw < 8 or bh < 6 or bw > 450 or bh > 350:
+            continue
+        out.append([y1, x1, y2, x2])
+        if len(out) >= 2:
+            break
+    return out
+
+
+class PlateBoxesResult(BaseModel):
+    """Lightweight schema for backfilling tight license plate boxes on existing crops."""
+
+    plate_boxes: list[list[int]] = Field(default_factory=list)
+
+    @field_validator("plate_boxes", mode="before")
+    @classmethod
+    def _clean_boxes(cls, v: Any) -> list[list[int]]:
+        return sanitize_plate_boxes(v)
 
 
 class VerificationResult(BaseModel):
@@ -84,6 +122,12 @@ class VerificationResult(BaseModel):
         "confirmed_cybercab", "possible_needs_review", "not_cybercab", "unidentifiable"
     ]
     confidence: float = Field(ge=0.0, le=1.0)
+    plate_boxes: list[list[int]] = Field(default_factory=list)
+
+    @field_validator("plate_boxes", mode="before")
+    @classmethod
+    def _clean_boxes(cls, v: Any) -> list[list[int]]:
+        return sanitize_plate_boxes(v)
 
 
 def parse_verification_json(raw_text: str) -> VerificationResult:
@@ -291,6 +335,8 @@ def apply_confirmation_gate(
 ) -> tuple[str, dict[str, Any]]:
     """Enforce strict quality, size, and confidence thresholds on confirmed_cybercab verdicts."""
     payload = res.model_dump()
+    payload["plate_boxes"] = sanitize_plate_boxes(res.plate_boxes)
+    payload["plate_boxes_checked"] = True
     if res.verdict != "confirmed_cybercab":
         return res.verdict, payload
 
@@ -490,6 +536,12 @@ def run_verification_batch(
                     payload["escalate_model"] = settings.gemini_escalate_model
                     payload["escalate"] = esc_payload
                     payload["verdict"] = esc_verdict
+                    payload["plate_boxes"] = (
+                        esc_payload.get("plate_boxes")
+                        if esc_payload.get("plate_boxes")
+                        else screener_payload.get("plate_boxes", [])
+                    )
+                    payload["plate_boxes_checked"] = True
                     verdict = esc_verdict
                     final_conf = (
                         min(res.confidence, esc_res.confidence)
@@ -502,6 +554,7 @@ def run_verification_batch(
                     payload["verdict"] = "possible_needs_review"
                     payload["demoted_reason"] = "escalate_error"
                     payload["escalate_error"] = str(esc_exc)[:200]
+                    payload["plate_boxes_checked"] = True
                     verdict = "possible_needs_review"
 
             return cand, res, None, {"verdict": verdict, "confidence": final_conf, "payload": payload}
@@ -565,3 +618,117 @@ def run_verification_batch(
         )
 
     return results
+
+
+PLATE_BACKFILL_PROMPT = (
+    "Locate any visible front or rear license plate on the main vehicle in this crop image. "
+    "Return tight [ymin, xmin, ymax, xmax] integer bounding boxes in 0..1000 normalized "
+    "coordinates, or [] if no license plate is visible (e.g. side profile or obstructed)."
+)
+
+
+def backfill_plate_boxes(
+    store: StateStore,
+    settings: Settings,
+    *,
+    limit: int = 500,
+    max_workers: int = 8,
+) -> dict[str, int]:
+    """Backfill tight Gemini-localized plate_boxes on existing confirmed Cybercab sightings."""
+    from google.genai import types
+
+    rows = store._conn.execute(
+        """
+        SELECT candidate_id, crop_path, vlm_json
+        FROM candidates
+        WHERE (vlm_verdict = 'confirmed_cybercab' OR human_label = 'tesla_cybercab')
+          AND (
+              vlm_json IS NULL
+              OR COALESCE(json_extract(vlm_json, '$.plate_boxes_checked'), 0) != 1
+          )
+        ORDER BY created_at DESC
+        LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
+    if not rows:
+        return {"checked": 0, "with_plates": 0, "no_plates": 0, "errors": 0}
+
+    candidates = [dict(r) for r in rows]
+    if settings.gcs_bucket:
+        missing = [
+            (f"crops/{c['candidate_id']}.jpg", Path(str(c["crop_path"])))
+            for c in candidates
+            if not Path(str(c["crop_path"])).exists()
+        ]
+        if missing:
+            download_batch_if_configured(
+                settings.gcs_bucket, missing, max_workers=settings.gcs_upload_workers
+            )
+
+    ready = [c for c in candidates if Path(str(c["crop_path"])).exists()]
+    if not ready:
+        return {"checked": 0, "with_plates": 0, "no_plates": 0, "errors": len(candidates)}
+
+    client = _make_gemini_client(settings)
+
+    def _locate_one(cand: dict[str, Any]) -> tuple[dict[str, Any], list[list[int]] | None, str | None]:
+        try:
+            crop_bytes = Path(str(cand["crop_path"])).read_bytes()
+            resp = client.models.generate_content(
+                model=settings.gemini_screen_model,
+                contents=[
+                    PLATE_BACKFILL_PROMPT,
+                    types.Part.from_bytes(data=crop_bytes, mime_type="image/jpeg"),
+                ],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=PlateBoxesResult,
+                    temperature=0.0,
+                ),
+            )
+            parsed = PlateBoxesResult.model_validate_json((resp.text or "{}").strip())
+            return cand, sanitize_plate_boxes(parsed.plate_boxes), None
+        except Exception as exc:
+            return cand, None, str(exc)
+
+    checked = 0
+    with_plates = 0
+    no_plates = 0
+    errors = len(candidates) - len(ready)
+
+    workers = max(1, min(max_workers, len(ready)))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(_locate_one, c) for c in ready]
+        for fut in as_completed(futures):
+            cand, boxes, err = fut.result()
+            if err is not None or boxes is None:
+                errors += 1
+                continue
+            raw_json = cand.get("vlm_json")
+            try:
+                merged = json.loads(raw_json) if raw_json else {}
+                if not isinstance(merged, dict):
+                    merged = {}
+            except Exception:
+                merged = {}
+            merged["plate_boxes"] = boxes
+            merged["plate_boxes_checked"] = True
+            store._conn.execute(
+                "UPDATE candidates SET vlm_json = ? WHERE candidate_id = ?",
+                (json.dumps(merged), str(cand["candidate_id"])),
+            )
+            checked += 1
+            if boxes:
+                with_plates += 1
+            else:
+                no_plates += 1
+
+    store._conn.commit()
+    return {
+        "checked": checked,
+        "with_plates": with_plates,
+        "no_plates": no_plates,
+        "errors": errors,
+    }
+
