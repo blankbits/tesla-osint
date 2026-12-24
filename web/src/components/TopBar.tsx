@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { SummaryPayload, TimeZoneKey } from '../types/osint';
 import { formatClock, formatNumber, formatRelative, TIMEZONE_OPTIONS } from '../utils/format';
 
-export type AppTab = 'chronological' | 'map' | 'pipeline';
+export type AppTab = 'pipeline' | 'map';
 
 interface TopBarProps {
   activeTab: AppTab;
@@ -55,11 +55,8 @@ export function TopBar({
     };
   }, [tzOpen]);
 
-  const hitCount = summary
-    ? summary.confirmedStats.confirmedCount + summary.confirmedStats.reviewCount
-    : null;
+  const confirmedCount = summary ? summary.confirmedStats.confirmedCount : null;
   const hitCamCount = summary ? summary.confirmedStats.distinctCamerasWithHits : null;
-  const candCount = summary ? summary.candidates.total : null;
   const syncAge = summary?.sync.lastSyncAt
     ? `Last synced ${formatRelative(summary.sync.lastSyncAt, now.getTime())}`
     : 'Refresh data';
@@ -77,21 +74,22 @@ export function TopBar({
       <nav className="primary-tabs" aria-label="Primary navigation">
         <button
           type="button"
-          className={`primary-tab${activeTab === 'chronological' ? ' active' : ''}`}
-          aria-current={activeTab === 'chronological' ? 'page' : undefined}
-          onClick={() => onTabChange('chronological')}
+          className={`primary-tab${activeTab === 'pipeline' ? ' active' : ''}`}
+          aria-current={activeTab === 'pipeline' ? 'page' : undefined}
+          onClick={() => onTabChange('pipeline')}
         >
           <svg className="tab-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path
-              d="M2.5 4h11M2.5 8h11M2.5 12h7"
+              d="M2 3.5h3.5v3H2v-3Zm8.5 0H14v3h-3.5v-3Zm0 6H14v3h-3.5v-3ZM5.5 5H8c1 0 1 6 2.5 6M5.5 5h5"
               stroke="currentColor"
-              strokeWidth="1.7"
+              strokeWidth="1.4"
               strokeLinecap="round"
+              strokeLinejoin="round"
             />
           </svg>
-          <span>Chronological</span>
+          <span>Pipeline</span>
           <span className="primary-tab-count">
-            {hitCount != null ? formatNumber(hitCount) : '—'}
+            {confirmedCount != null ? formatCompact(confirmedCount) : '—'}
           </span>
         </button>
 
@@ -112,27 +110,6 @@ export function TopBar({
           <span>Map</span>
           <span className="primary-tab-count">
             {hitCamCount != null ? formatNumber(hitCamCount) : '—'}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          className={`primary-tab${activeTab === 'pipeline' ? ' active' : ''}`}
-          aria-current={activeTab === 'pipeline' ? 'page' : undefined}
-          onClick={() => onTabChange('pipeline')}
-        >
-          <svg className="tab-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path
-              d="M2 3.5h3.5v3H2v-3Zm8.5 0H14v3h-3.5v-3Zm0 6H14v3h-3.5v-3ZM5.5 5H8c1 0 1 6 2.5 6M5.5 5h5"
-              stroke="currentColor"
-              strokeWidth="1.4"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-          <span>Pipeline</span>
-          <span className="primary-tab-count">
-            {candCount != null ? formatCompact(candCount) : '—'}
           </span>
         </button>
       </nav>

@@ -148,9 +148,8 @@ export function HelpModal({ summary, onClose }: HelpModalProps) {
           </div>
 
           <div className="help-shortcuts">
-            <span><kbd>1</kbd> Chronological</span>
+            <span><kbd>1</kbd> Pipeline</span>
             <span><kbd>2</kbd> Map</span>
-            <span><kbd>3</kbd> Pipeline</span>
             <span><kbd>←</kbd> <kbd>→</kbd> Browse</span>
             <span><kbd>B</kbd> Toggle BBox</span>
             <span><kbd>Esc</kbd> Close</span>

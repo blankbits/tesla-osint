@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { CandidateRecord, FrameRecord, SummaryPayload, TimeZoneKey } from './types/osint';
 import { TopBar, type AppTab } from './components/TopBar';
-import { SightingsTab } from './components/SightingsTab';
 import { MapTab } from './components/MapTab';
 import { RawDataTab } from './components/RawDataTab';
 import { MediaLightbox, type LightboxState } from './components/MediaLightbox';
@@ -10,7 +9,7 @@ import { HelpModal } from './components/HelpModal';
 import { formatTimestamp } from './utils/format';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<AppTab>('chronological');
+  const [activeTab, setActiveTab] = useState<AppTab>('pipeline');
   const [timezone, setTimezone] = useState<TimeZoneKey>('CT');
   const [summary, setSummary] = useState<SummaryPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -65,9 +64,8 @@ export default function App() {
         return;
       }
       if (lightbox || helpOpen) return;
-      if (e.key === '1') setActiveTab('chronological');
+      if (e.key === '1') setActiveTab('pipeline');
       if (e.key === '2') setActiveTab('map');
-      if (e.key === '3') setActiveTab('pipeline');
       if (e.key === '?') setHelpOpen(true);
     };
     window.addEventListener('keydown', onKey);
@@ -110,24 +108,7 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'chronological' ? (
-          <SightingsTab
-            summary={summary}
-            timezone={timezone}
-            refreshTick={refreshTick}
-            onOpenCandidateLightbox={handleOpenCandidateLightbox}
-            onInspectInRaw={handleInspectInPipeline}
-            onOpenHelp={() => setHelpOpen(true)}
-          />
-        ) : activeTab === 'map' ? (
-          <MapTab
-            summary={summary}
-            timezone={timezone}
-            refreshTick={refreshTick}
-            onOpenCandidateLightbox={handleOpenCandidateLightbox}
-            onInspectInRaw={handleInspectInPipeline}
-          />
-        ) : (
+        {activeTab === 'pipeline' ? (
           <RawDataTab
             summary={summary}
             timezone={timezone}
@@ -136,6 +117,14 @@ export default function App() {
             onSelectCandidateId={setSelectedCandidateId}
             onOpenCandidateLightbox={handleOpenCandidateLightbox}
             onOpenFrameLightbox={handleOpenFrameLightbox}
+          />
+        ) : (
+          <MapTab
+            summary={summary}
+            timezone={timezone}
+            refreshTick={refreshTick}
+            onOpenCandidateLightbox={handleOpenCandidateLightbox}
+            onInspectInRaw={handleInspectInPipeline}
           />
         )}
       </main>
@@ -158,7 +147,7 @@ export default function App() {
             setLightbox((prev) => (prev ? { ...prev, index: nextIndex } : null))
           }
           onInspectInRaw={
-            activeTab === 'chronological' || activeTab === 'map' || lightbox.kind === 'frame'
+            activeTab === 'map' || lightbox.kind === 'frame'
               ? handleInspectInPipeline
               : undefined
           }

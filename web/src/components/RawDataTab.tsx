@@ -64,7 +64,7 @@ export function RawDataTab({
   const [subView, setSubView] = useState<'candidates' | 'frames' | 'assets'>('candidates');
 
   // Candidates state
-  const [verdict, setVerdict] = useState<string>('all');
+  const [verdict, setVerdict] = useState<string>('confirmed_cybercab');
   const [humanLabel, setHumanLabel] = useState<string>('all');
   const [minHeuristic, setMinHeuristic] = useState<string>('0');
   const [sort, setSort] = useState<string>('newest');
@@ -474,7 +474,7 @@ export function RawDataTab({
                 <span>CROP</span>
                 <span>TIME ({timezone})</span>
                 <span>CAMERA</span>
-                <span className="text-right">YOLO</span>
+                <span className="text-right">{detShort}</span>
                 <span className="text-right">HSV</span>
                 <span className="text-right">{vlmShort}</span>
                 <span>VERDICT</span>
@@ -489,6 +489,10 @@ export function RawDataTab({
                   candItems.map((item) => {
                     const vMeta = verdictMeta(item.vlmVerdict);
                     const isSelected = activeDetail?.candidateId === item.candidateId;
+                    const cuesText =
+                      (item.vlm?.observed_cues || []).slice(0, 4).join(' · ') ||
+                      item.vlm?.confuser_check ||
+                      '';
                     return (
                       <button
                         key={item.candidateId}
@@ -525,6 +529,11 @@ export function RawDataTab({
                         <div>
                           <span className={`badge badge-${vMeta.tone}`}>{vMeta.shortLabel}</span>
                         </div>
+                        {cuesText && (
+                          <div className="raw-row-cues" title={item.vlm?.confuser_check || cuesText}>
+                            {cuesText}
+                          </div>
+                        )}
                       </button>
                     );
                   })
