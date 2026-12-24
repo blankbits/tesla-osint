@@ -1,70 +1,82 @@
 import { useState } from 'react';
 import type { CandidateRecord } from '../types/osint';
-import { verdictMeta } from '../utils/format';
 
-export type MediaSourceMode = 'crop' | 'raw' | 'context';
+export type MediaSourceMode = 'crop' | 'context';
 
 interface CandidateImageProps {
   candidate: CandidateRecord;
   mode: MediaSourceMode;
-  showBox?: boolean;
   lazy?: boolean;
   onClick?: () => void;
   className?: string;
 }
 
-function strokeForVerdict(verdict: string | null): string {
-  switch (verdict) {
-    case 'confirmed_cybercab':
-      return '#10b981';
-    case 'possible_needs_review':
-      return '#f59e0b';
-    case 'not_cybercab':
-      return '#ef4444';
-    case 'unidentifiable':
-      return '#38bdf8';
-    default:
-      return '#94a3b8';
+export function isCandidatePubliclyCleared(candidate: CandidateRecord): boolean {
+  if (typeof candidate.publicMediaAllowed === 'boolean') {
+    return candidate.publicMediaAllowed;
   }
+  return (
+    candidate.vlmVerdict === 'confirmed_cybercab' ||
+    candidate.humanLabel === 'tesla_cybercab'
+  );
 }
 
 export function CandidateImage({
   candidate,
   mode,
-  showBox = true,
   lazy = false,
   onClick,
   className = '',
 }: CandidateImageProps) {
+  const allowed = isCandidatePubliclyCleared(candidate);
   const src =
-    mode === 'raw'
-      ? candidate.rawUrl
-      : mode === 'context'
+    allowed
+      ? mode === 'context'
         ? candidate.contextUrl
-        : candidate.cropUrl;
+        : candidate.cropUrl
+      : null;
   const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
-  const stroke = strokeForVerdict(candidate.vlmVerdict);
-  const vMeta = verdictMeta(candidate.vlmVerdict);
-  const isFrame = mode === 'raw' || mode === 'context';
-  const Wrapper = onClick ? 'button' : 'div';
-  const isLoading = loadedSrc !== src;
+  const isFrame = mode === 'context';
+  const Wrapper = onClick && src ? 'button' : 'div';
+  const isLoading = Boolean(src) && loadedSrc !== src;
 
-  const badgeText = `${vMeta.shortLabel}${candidate.vlmConfidence != null ? ` ${(candidate.vlmConfidence * 100).toFixed(0)}%` : ''}`;
-  const badgeW = Math.min(34, badgeText.length * 1.15 + 2.4);
-  const badgeX = candidate.normBbox
-    ? Math.max(0.4, Math.min(99.6 - badgeW, candidate.normBbox.x))
-    : 0;
-  const badgeY = candidate.normBbox
-    ? candidate.normBbox.y < 4.5
-      ? Math.min(96.2, candidate.normBbox.y + candidate.normBbox.h + 0.6)
-      : candidate.normBbox.y - 3.6
-    : 0;
+  if (!allowed || !src) {
+    return (
+      <div
+        className={`media-frame${isFrame ? ' ratio-16-9' : ' ratio-crop'} candidate-privacy-placeholder${className ? ` ${className}` : ''}`}
+        role="img"
+        aria-label="Bystander media hidden for privacy compliance"
+      >
+        <div className="privacy-placeholder-inner">
+          <svg
+            width="22"
+            height="22"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.75"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+            <rect x="9" y="10" width="6" height="5" rx="1" />
+            <path d="M10 10V8.5a2 2 0 1 1 4 0V10" />
+          </svg>
+          <span className="privacy-placeholder-title">Bystander media hidden for privacy</span>
+          <span className="privacy-placeholder-sub">
+            Public view serves plate-blurred confirmed Cybercab sightings only.
+          </span>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <Wrapper
-      type={onClick ? 'button' : undefined}
-      className={`media-frame${isFrame ? ' ratio-16-9' : ' ratio-crop'}${onClick ? ' clickable' : ''}${className ? ` ${className}` : ''}`}
-      onClick={onClick}
+      type={onClick && src ? 'button' : undefined}
+      className={`media-frame${isFrame ? ' ratio-16-9' : ' ratio-crop'}${onClick && src ? ' clickable' : ''}${className ? ` ${className}` : ''}`}
+      onClick={onClick && src ? onClick : undefined}
     >
       <img
         key={src}
@@ -77,44 +89,7 @@ export function CandidateImage({
         draggable={false}
       />
 
-      {isLoading && <div className="media-loading mono">Loading image…</div>}
-
-      {mode === 'raw' && showBox && candidate.normBbox && !isLoading && (
-        <svg
-          className="media-svg"
-          viewBox="0 0 100 100"
-          preserveAspectRatio="none"
-          aria-hidden="true"
-        >
-          <rect
-            x={candidate.normBbox.x}
-            y={candidate.normBbox.y}
-            width={candidate.normBbox.w}
-            height={candidate.normBbox.h}
-            fill={`${stroke}1a`}
-            stroke={stroke}
-            strokeWidth={0.45}
-          />
-          <rect
-            x={badgeX}
-            y={badgeY}
-            width={badgeW}
-            height={3.2}
-            fill={stroke}
-            rx={0.4}
-          />
-          <text
-            x={badgeX + 0.7}
-            y={badgeY + 2.35}
-            fill="#05080d"
-            fontSize="2.1"
-            fontWeight="700"
-            fontFamily="JetBrains Mono, ui-monospace, monospace"
-          >
-            {badgeText}
-          </text>
-        </svg>
-      )}
+      {isLoading && <div className="media-loading mono">Loading blurred image…</div>}
     </Wrapper>
   );
 }

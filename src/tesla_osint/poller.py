@@ -143,6 +143,7 @@ class PollStats:
     saved: int = 0
     skipped_unexpired: int = 0
     skipped_backoff: int = 0
+    skipped_min_interval: int = 0
     not_modified: int = 0
     unchanged_hash: int = 0
     placeholders_filtered: int = 0
@@ -262,6 +263,15 @@ async def poll_once(
             and state.expires_at > now
         ):
             stats.skipped_unexpired += 1
+            return
+
+        # Skip cameras polled within min_poll_interval_sec (persists across VM restarts)
+        if (
+            settings.min_poll_interval_sec > 0
+            and state.last_poll_at is not None
+            and (now - state.last_poll_at) < settings.min_poll_interval_sec
+        ):
+            stats.skipped_min_interval += 1
             return
 
         url = cam.screenshot_address or settings.image_url_template.format(camera_id=cam.camera_id)

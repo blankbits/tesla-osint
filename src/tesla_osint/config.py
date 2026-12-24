@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     catalog_max_age_hours: float = Field(default=24.0, gt=0.0)
     placeholder_backoff_threshold: int = Field(default=3, ge=1, le=20)
     placeholder_backoff_sec: int = Field(default=3600, ge=300, le=86400)
+    min_poll_interval_sec: int = Field(default=240, ge=0, le=3600)
 
     # Storage, retention & GCP
     data_dir: Path = Path("data")

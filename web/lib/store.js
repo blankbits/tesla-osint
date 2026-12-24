@@ -8,6 +8,7 @@ import {
   listObjects,
   parseGsUri,
 } from './gcs.js';
+import { isPublicCybercabCandidate } from './privacy.js';
 
 const CACHE_DIR = process.env.TESLA_OSINT_WEB_CACHE || '/tmp/tesla-osint-web';
 const DB_LOCAL_PATH = path.join(CACHE_DIR, 'state.db');
@@ -275,6 +276,11 @@ function formatCandidateRow(row) {
   const vlm = safeJsonParse(row.vlm_json);
   const cam = resolveCamera(row.camera_id);
   const humanLabel = resolveHumanLabel(row.candidate_id, row.human_label);
+  const publicMediaAllowed = isPublicCybercabCandidate({
+    vlmVerdict: row.vlm_verdict,
+    humanLabel,
+  });
+  const encodedId = encodeURIComponent(String(row.candidate_id));
 
   return {
     candidateId: String(row.candidate_id),
@@ -304,9 +310,10 @@ function formatCandidateRow(row) {
     vlm: vlm || null,
     humanLabel,
     hasContext: Boolean(row.context_path),
-    cropUrl: `/api/media/crop/${encodeURIComponent(String(row.candidate_id))}`,
-    contextUrl: `/api/media/context/${encodeURIComponent(String(row.candidate_id))}`,
-    rawUrl: `/api/media/raw/${encodeURIComponent(String(row.frame_id))}`,
+    publicMediaAllowed,
+    cropUrl: publicMediaAllowed ? `/api/media/crop/${encodedId}` : null,
+    contextUrl: publicMediaAllowed ? `/api/media/context/${encodedId}` : null,
+    rawUrl: null,
     frameGcsUri: row.frame_gcs_uri || null,
   };
 }
@@ -529,8 +536,8 @@ export function getSummary() {
   const gateRow = conn
     .prepare(`
       SELECT
-        SUM(CASE WHEN vlm_verdict IS NULL AND heuristic_score < 0.28 THEN 1 ELSE 0 END) AS below_gate,
-        SUM(CASE WHEN vlm_verdict IS NULL AND heuristic_score >= 0.28 THEN 1 ELSE 0 END) AS queued_vlm
+        SUM(CASE WHEN vlm_verdict IS NULL AND heuristic_score < 0.32 THEN 1 ELSE 0 END) AS below_gate,
+        SUM(CASE WHEN vlm_verdict IS NULL AND heuristic_score >= 0.32 THEN 1 ELSE 0 END) AS queued_vlm
       FROM candidates
     `)
     .get();
@@ -689,7 +696,7 @@ export function getSummary() {
     },
     models: {
       detector: 'yolo11n.pt',
-      detectorImgSz: 1280,
+      detectorImgSz: 960,
       detectorConf: 0.25,
       heuristic: 'hsv-lab-gold-v1',
       embeddingModel: modelArtifacts[0]?.fileName || 'stage2_dinov2_v1.joblib',
@@ -710,9 +717,9 @@ function buildCandidateWhereClause(opts) {
   } else if (opts.verdict === 'unverified') {
     clauses.push('c.vlm_verdict IS NULL');
   } else if (opts.verdict === 'queued') {
-    clauses.push('c.vlm_verdict IS NULL AND c.heuristic_score >= 0.28');
+    clauses.push('c.vlm_verdict IS NULL AND c.heuristic_score >= 0.32');
   } else if (opts.verdict === 'below_gate') {
-    clauses.push('c.vlm_verdict IS NULL AND c.heuristic_score < 0.28');
+    clauses.push('c.vlm_verdict IS NULL AND c.heuristic_score < 0.32');
   } else if (opts.verdict && opts.verdict !== 'all') {
     clauses.push('c.vlm_verdict = ?');
     params.push(opts.verdict);
@@ -1012,6 +1019,25 @@ export function getFrameGcsLocation(frameId) {
   return parseGsUri(String(row.gcs_uri));
 }
 
+export function getFrameOtherNormBboxes(frameId, excludeCandidateId) {
+  const conn = getDb();
+  const rows = conn
+    .prepare(`
+      SELECT c.bbox_json, f.width, f.height
+      FROM candidates c
+      JOIN frames f ON f.frame_id = c.frame_id
+      WHERE c.frame_id = ? AND c.candidate_id != ?
+    `)
+    .all(String(frameId), String(excludeCandidateId));
+  const out = [];
+  for (const r of rows) {
+    const bbox = safeJsonParse(r.bbox_json);
+    const norm = normalizeBbox(bbox, Number(r.width), Number(r.height));
+    if (norm) out.push(norm);
+  }
+  return out;
+}
+
 export function getMapData({ includeReview = false, humanOnly = false, hours = 0 } = {}) {
   const conn = getDb();
   const maxRow = conn.prepare('SELECT MAX(captured_at) AS max_ts FROM frames').get();
@@ -1072,8 +1098,13 @@ export function getMapData({ includeReview = false, humanOnly = false, hours = 0
     const heuristic = safeJsonParse(r.heuristic_json);
     const bbox = safeJsonParse(r.bbox_json);
     const humanLabel = resolveHumanLabel(r.candidate_id, r.human_label);
+    const publicMediaAllowed = isPublicCybercabCandidate({
+      vlmVerdict: r.vlm_verdict,
+      humanLabel,
+    });
     const capturedAt = new Date(Number(r.captured_at) * 1000).toISOString();
     const cid = String(r.candidate_id);
+    const encodedCid = encodeURIComponent(cid);
     const fid = String(r.frame_id);
     const camId = String(r.camera_id);
 
@@ -1108,9 +1139,10 @@ export function getMapData({ includeReview = false, humanOnly = false, hours = 0
       imageQuality: vlm?.image_quality || null,
       humanLabel,
       hasContext: Boolean(r.context_path),
-      cropUrl: `/api/media/crop/${encodeURIComponent(cid)}`,
-      contextUrl: `/api/media/context/${encodeURIComponent(cid)}`,
-      rawUrl: `/api/media/raw/${encodeURIComponent(fid)}`,
+      publicMediaAllowed,
+      cropUrl: publicMediaAllowed ? `/api/media/crop/${encodedCid}` : null,
+      contextUrl: publicMediaAllowed ? `/api/media/context/${encodedCid}` : null,
+      rawUrl: null,
       frameGcsUri: r.frame_gcs_uri || null,
     };
     points.push(pt);
@@ -1137,6 +1169,9 @@ export function getMapData({ includeReview = false, humanOnly = false, hours = 0
       latestCandidateId: cid,
       latestCropUrl: pt.cropUrl,
     };
+    if (!existing.latestCropUrl && pt.cropUrl) {
+      existing.latestCropUrl = pt.cropUrl;
+    }
     existing.hitCount += 1;
     if (r.vlm_verdict === 'confirmed_cybercab') existing.confirmedCount += 1;
     if (r.vlm_verdict === 'possible_needs_review') existing.reviewCount += 1;
@@ -1217,13 +1252,8 @@ export function getMapData({ includeReview = false, humanOnly = false, hours = 0
 export function getAssets() {
   return {
     bucket: GCS_BUCKET,
-    seedPositives: seedImages.map((s) => ({
-      fileName: s.fileName,
-      objectPath: s.name,
-      sizeBytes: s.size,
-      updated: s.updated,
-      url: `/api/media/seed/${encodeURIComponent(s.fileName)}`,
-    })),
+    seedCount: seedImages.length,
+    seedPositives: [],
     models: modelArtifacts.map((m) => ({
       fileName: m.fileName,
       objectPath: m.name,

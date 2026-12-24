@@ -175,7 +175,7 @@ export function PipelineSankey({
       labelSide: 'right',
     };
 
-    // Col 3: Screened, Queued >=0.28, Below Gate <0.28
+    // Col 3: Screened, Queued >=0.32, Below Gate <0.32
     const c3Vals = [flow.vlmScreened, flow.queuedForVlm, flow.belowVlmGate];
     const c3 = allocateHeights(c3Vals, USABLE_H - 8, 22, 26);
     const nScreen: NodeGeom = {
@@ -198,7 +198,7 @@ export function PipelineSankey({
       x: colX[2],
       y: c3.y[1],
       h: c3.h[1],
-      label: 'Queued ≥ 0.28',
+      label: 'Queued ≥ 0.32',
       sublabel: 'awaiting VLM',
       count: flow.queuedForVlm,
       pctText: formatPct(flow.queuedForVlm / totalCrops, 1),
@@ -212,7 +212,7 @@ export function PipelineSankey({
       x: colX[2],
       y: c3.y[2],
       h: c3.h[2],
-      label: 'Below Gate < 0.28',
+      label: 'Below Gate < 0.32',
       sublabel: 'low score',
       count: flow.belowVlmGate,
       pctText: formatPct(flow.belowVlmGate / totalCrops, 1),
@@ -445,8 +445,8 @@ export function PipelineSankey({
           ]
         : [],
       bullets: [
-        `Polls up to 210 downtown Austin DOT CCTV cameras (b4k4-adkb), skipping unavailable placeholders and duplicate frozen frames via SHA-256.`,
-        `Runs ${detShort} (${detFull}) at ${models?.detectorImgSz ?? 1280}px with confidence ≥ ${models?.detectorConf ?? 0.25} on COCO car and truck classes.`,
+        `Polls up to 825 austin_metro City of Austin — Austin Transportation & Public Works CCTV cameras (b4k4-adkb), with 60-min placeholder backoff, 240s restart poll-interval guard, and SHA-256 frozen-frame dedup.`,
+        `Runs ${detShort} (${detFull}) at ${models?.detectorImgSz ?? 960}px with confidence ≥ ${models?.detectorConf ?? 0.25} on COCO car and truck classes.`,
         `Discards tiny bounding boxes under 32px wide/tall and extracts a 25%-padded vehicle crop plus a 1280px Set-of-Mark (SoM) intersection context image.`,
       ],
     },
@@ -466,7 +466,7 @@ export function PipelineSankey({
       bullets: [
         `Applies vectorized sRGB → HSV and approximate CIE L*a*b* color scoring inside the inner vehicle bounding box to catch Cybercab metallic champagne-gold paint.`,
         `Daytime penalizes oversaturated yellow buses/taxis and checks aspect ratio; nighttime boosts horizontal front/rear lightbar and red tail-glow cues.`,
-        `Saves crops scoring ≥ 0.18 (plus a 2% random negative sample for calibration). Only crops scoring ≥ 0.28 enter the Stage 3 screening queue.`,
+        `Saves crops scoring ≥ 0.18 (plus a 2% random negative sample for calibration). Only crops scoring ≥ 0.32 enter the Stage 3 screening queue.`,
       ],
     },
     3: {
@@ -478,13 +478,13 @@ export function PipelineSankey({
       stats: flow
         ? [
             { label: 'VLM Screened', value: formatNumber(flow.vlmScreened) },
-            { label: 'Queued ≥ 0.28', value: formatNumber(flow.queuedForVlm) },
-            { label: 'Below Gate < 0.28', value: formatNumber(flow.belowVlmGate) },
+            { label: 'Queued ≥ 0.32', value: formatNumber(flow.queuedForVlm) },
+            { label: 'Below Gate < 0.32', value: formatNumber(flow.belowVlmGate) },
           ]
         : [],
       bullets: [
-        `Prioritizes the highest-scoring unverified crops (heuristic ≥ 0.28) each cycle for dual-image review using ${vlmShort} (${vlmFull}) at temperature 0.0.`,
-        `Sends both the tight vehicle crop and full intersection Set-of-Mark frame alongside ${exemplars} real Austin CCTV few-shot exemplars (daytime/nighttime positives + hard negatives).`,
+        `Prioritizes the highest-scoring unverified crops (heuristic ≥ 0.32) each cycle for dual-image review using ${vlmShort} (${vlmFull}) at temperature 0.0, escalating positives to gemini-3.8-flash adversarial confirmation.`,
+        `Sends both the tight vehicle crop and full intersection Set-of-Mark frame alongside ${exemplars} plate-blurred Austin CCTV few-shot exemplars (daytime/nighttime positives + hard negatives).`,
         `Enforces observe-then-decide JSON: lists visible cues and checks confusers (Model Y Juniper, Model 3, Cybertruck, Waymo I-PACE LiDAR dome, Prius/Ioniq 6) before emitting a verdict. Optional DINOv2 calibrated classifier (${embFull}) scores embeddings when enabled.`,
       ],
     },

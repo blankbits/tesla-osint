@@ -305,3 +305,71 @@ def test_schema_migration_adds_new_columns_to_legacy_db(tmp_path: Path) -> None:
             r[1] for r in store._conn.execute("PRAGMA table_info(frames)").fetchall()
         }
         assert "retention_state" in frame_cols
+
+
+@pytest.mark.asyncio
+async def test_min_poll_interval_persists_across_restarts(tmp_path: Path) -> None:
+    jpg = _jpeg_bytes((190, 165, 110))
+    now = [10_000.0]
+    cam = CameraRecord(camera_id="777", location_name="Restart Guard Cam")
+    settings = Settings(
+        data_dir=tmp_path,
+        min_poll_interval_sec=240,
+        jitter_ms_min=0,
+        jitter_ms_max=0,
+    )
+
+    def _make_limiter() -> SlidingWindowRateLimiter:
+        return SlidingWindowRateLimiter(
+            max_requests_per_5min=100,
+            max_rps=100.0,
+            jitter_ms_min=0,
+            jitter_ms_max=0,
+            sleep=lambda _s: _noop_coro(),
+        )
+
+    with StateStore(settings.db_path) as store:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=jpg))
+        ) as client:
+            # Initial poll with no Expires header
+            s1 = await poll_once(
+                [cam],
+                settings,
+                store,
+                client=client,
+                limiter=_make_limiter(),
+                now_fn=lambda: now[0],
+                upload_raw=False,
+            )
+            assert s1.requested == 1
+            assert s1.skipped_min_interval == 0
+
+            # Simulated VM restart 60s later with brand-new rate limiter: must skip
+            now[0] += 60.0
+            s2 = await poll_once(
+                [cam],
+                settings,
+                store,
+                client=client,
+                limiter=_make_limiter(),
+                now_fn=lambda: now[0],
+                upload_raw=False,
+            )
+            assert s2.requested == 0
+            assert s2.skipped_min_interval == 1
+
+            # After 250s total elapsed (>= 240s): allowed again
+            now[0] += 190.0
+            s3 = await poll_once(
+                [cam],
+                settings,
+                store,
+                client=client,
+                limiter=_make_limiter(),
+                now_fn=lambda: now[0],
+                upload_raw=False,
+            )
+            assert s3.requested == 1
+            assert s3.skipped_min_interval == 0
+

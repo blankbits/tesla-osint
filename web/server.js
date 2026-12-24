@@ -2,17 +2,22 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fetchObjectStream } from './lib/gcs.js';
+import { downloadObjectBuffer } from './lib/gcs.js';
+import {
+  blurContextJpeg,
+  blurCropJpeg,
+  getOrBlurCached,
+  isPublicCybercabCandidate,
+} from './lib/privacy.js';
 import {
   ensureFresh,
   getAssets,
   getCandidateById,
-  getFrameGcsLocation,
+  getFrameOtherNormBboxes,
   getHealth,
   getMapData,
   getSummary,
   queryCandidates,
-  queryFrames,
   querySightings,
 } from './lib/store.js';
 
@@ -38,7 +43,6 @@ const MIME_TYPES = {
 };
 
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,120}$/;
-const SAFE_FILE_RE = /^[a-zA-Z0-9._-]{1,120}$/;
 
 function sendJson(res, statusCode, payload) {
   res.writeHead(statusCode, {
@@ -48,32 +52,27 @@ function sendJson(res, statusCode, payload) {
   res.end(JSON.stringify(payload));
 }
 
-async function streamGcsMedia(res, objectPath, { bucket, cacheSeconds = 86400 } = {}) {
+async function sendBlurredJpeg(res, cacheKey, objectPath, redactionHeader, transformFn, cacheSeconds = 86400) {
   try {
-    const result = bucket
-      ? await fetchObjectStream(objectPath, bucket)
-      : await fetchObjectStream(objectPath);
-    if (!result || !result.stream) {
+    const outBuf = await getOrBlurCached(cacheKey, async () => {
+      const rawBuf = await downloadObjectBuffer(objectPath);
+      if (!rawBuf) return null;
+      return transformFn(rawBuf);
+    });
+    if (!outBuf) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Image not found');
       return;
     }
-    /** @type {Record<string, string>} */
-    const headers = {
-      'Content-Type': result.contentType,
+    res.writeHead(200, {
+      'Content-Type': 'image/jpeg',
+      'Content-Length': String(outBuf.length),
       'Cache-Control': `public, max-age=${cacheSeconds}, immutable`,
-    };
-    if (result.contentLength) {
-      headers['Content-Length'] = result.contentLength;
-    }
-    res.writeHead(200, headers);
-    result.stream.on('error', () => {
-      if (!res.headersSent) res.writeHead(502);
-      res.end();
+      'X-Privacy-Redaction': redactionHeader,
     });
-    result.stream.pipe(res);
+    res.end(outBuf);
   } catch (err) {
-    console.error(`Media error for ${objectPath}:`, err?.message || err);
+    console.error(`Blurred media error for ${objectPath}:`, err?.message || err);
     if (!res.headersSent) {
       res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
     }
@@ -142,55 +141,79 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // Media streaming endpoints
+    // Privacy-hardened media endpoints: only confirmed Cybercab sightings with plate/bystander blur
     if (pathname.startsWith('/api/media/crop/')) {
       const id = decodeURIComponent(pathname.slice('/api/media/crop/'.length));
       if (!SAFE_ID_RE.test(id)) {
-        res.writeHead(400);
-        res.end('Invalid candidate ID');
+        sendJson(res, 400, { ok: false, error: 'Invalid candidate ID' });
         return;
       }
-      await streamGcsMedia(res, `crops/${id}.jpg`);
+      await ensureFresh(false);
+      const cand = getCandidateById(id);
+      if (!cand) {
+        sendJson(res, 404, { ok: false, error: 'Candidate not found' });
+        return;
+      }
+      if (!isPublicCybercabCandidate(cand)) {
+        sendJson(res, 403, {
+          ok: false,
+          error: 'Public media is restricted to confirmed Cybercab sightings.',
+        });
+        return;
+      }
+      await sendBlurredJpeg(
+        res,
+        `crop:${id}`,
+        `crops/${id}.jpg`,
+        'plate-blur',
+        (rawBuf) => blurCropJpeg(rawBuf)
+      );
       return;
     }
 
     if (pathname.startsWith('/api/media/context/')) {
       const id = decodeURIComponent(pathname.slice('/api/media/context/'.length));
       if (!SAFE_ID_RE.test(id)) {
-        res.writeHead(400);
-        res.end('Invalid candidate ID');
+        sendJson(res, 400, { ok: false, error: 'Invalid candidate ID' });
         return;
       }
-      await streamGcsMedia(res, `context/${id}.jpg`);
+      await ensureFresh(false);
+      const cand = getCandidateById(id);
+      if (!cand) {
+        sendJson(res, 404, { ok: false, error: 'Candidate not found' });
+        return;
+      }
+      if (!isPublicCybercabCandidate(cand)) {
+        sendJson(res, 403, {
+          ok: false,
+          error: 'Public media is restricted to confirmed Cybercab sightings.',
+        });
+        return;
+      }
+      const otherBoxes = getFrameOtherNormBboxes(cand.frameId, cand.candidateId);
+      await sendBlurredJpeg(
+        res,
+        `ctx:${id}`,
+        `context/${id}.jpg`,
+        'spotlight-and-plate-blur',
+        (rawBuf) => blurContextJpeg(rawBuf, cand.normBbox, otherBoxes)
+      );
       return;
     }
 
     if (pathname.startsWith('/api/media/seed/')) {
-      const filename = decodeURIComponent(pathname.slice('/api/media/seed/'.length));
-      if (!SAFE_FILE_RE.test(filename) || filename.includes('..')) {
-        res.writeHead(400);
-        res.end('Invalid filename');
-        return;
-      }
-      await streamGcsMedia(res, `seed_positives/night/${filename}`);
+      sendJson(res, 403, {
+        ok: false,
+        error: 'Public training seed image access is disabled for privacy compliance.',
+      });
       return;
     }
 
     if (pathname.startsWith('/api/media/raw/')) {
-      const frameId = decodeURIComponent(pathname.slice('/api/media/raw/'.length));
-      if (!SAFE_ID_RE.test(frameId)) {
-        res.writeHead(400);
-        res.end('Invalid frame ID');
-        return;
-      }
-      await ensureFresh(false);
-      const loc = getFrameGcsLocation(frameId);
-      if (!loc) {
-        res.writeHead(404);
-        res.end('Frame not found');
-        return;
-      }
-      await streamGcsMedia(res, loc.objectPath, { bucket: loc.bucket });
+      sendJson(res, 403, {
+        ok: false,
+        error: 'Public raw CCTV frame access is disabled for privacy compliance.',
+      });
       return;
     }
 
@@ -267,16 +290,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/frames') {
-      await ensureFresh(false);
-      const data = queryFrames({
-        q: url.searchParams.get('q') || '',
-        camera: url.searchParams.get('camera') || '',
-        onlyWithHits: url.searchParams.get('onlyWithHits') === 'true',
-        hasCandidates: url.searchParams.get('hasCandidates') === 'true',
-        limit: Number.parseInt(url.searchParams.get('limit') || '24', 10),
-        offset: Number.parseInt(url.searchParams.get('offset') || '0', 10),
+      sendJson(res, 403, {
+        ok: false,
+        error: 'Public raw frame listing is disabled for privacy compliance.',
       });
-      sendJson(res, 200, data);
       return;
     }
 

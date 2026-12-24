@@ -68,6 +68,7 @@ async def test_poller_etag_expires_and_placeholder_detection(tmp_path: Path) -> 
         jitter_ms_min=0,
         jitter_ms_max=0,
         max_concurrency=2,
+        min_poll_interval_sec=0,
     )
     cams = [
         CameraRecord(

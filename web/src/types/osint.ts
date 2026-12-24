@@ -63,9 +63,10 @@ export interface CandidateRecord {
   vlm: VlmPayload | null;
   humanLabel: string | null;
   hasContext: boolean;
-  cropUrl: string;
-  contextUrl: string;
-  rawUrl: string;
+  publicMediaAllowed?: boolean;
+  cropUrl: string | null;
+  contextUrl: string | null;
+  rawUrl: string | null;
   frameGcsUri: string | null;
 }
 
@@ -224,7 +225,7 @@ export interface MapCameraCluster {
   avgYolo: number;
   lastSeenAt: string;
   latestCandidateId: string;
-  latestCropUrl: string;
+  latestCropUrl: string | null;
 }
 
 export interface PolledCamera {
@@ -267,12 +268,13 @@ export interface PagedResponse<T> {
 
 export interface AssetsPayload {
   bucket: string;
+  seedCount?: number;
   seedPositives: {
     fileName: string;
     objectPath: string;
     sizeBytes: number;
     updated: string;
-    url: string;
+    url?: string;
   }[];
   models: {
     fileName: string;

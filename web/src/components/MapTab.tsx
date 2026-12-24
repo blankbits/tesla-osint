@@ -253,7 +253,7 @@ export function MapTab({
         maxNativeZoom: 16,
         maxZoom: 19,
         zIndex: 1,
-        attribution: 'Tiles &copy; Esri &copy; OpenStreetMap · Austin DOT',
+        attribution: 'Tiles &copy; Esri &copy; OpenStreetMap · City of Austin — Austin Transportation & Public Works',
       }
     ).addTo(map);
 
@@ -569,7 +569,25 @@ export function MapTab({
                         className="map-sighting-thumb"
                         onClick={() => onOpenCandidateLightbox(selectedPoints, idx)}
                       >
-                        <img src={pt.cropUrl} alt="" loading="lazy" />
+                        {pt.cropUrl ? (
+                          <img src={pt.cropUrl} alt="" loading="lazy" />
+                        ) : (
+                          <span className="map-thumb-placeholder" aria-label="Hidden for privacy">
+                            <svg
+                              width="16"
+                              height="16"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.75"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              aria-hidden="true"
+                            >
+                              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                            </svg>
+                          </span>
+                        )}
                       </button>
                       <div className="map-sighting-body">
                         <div className="badge-row">
@@ -618,7 +636,25 @@ export function MapTab({
                       onClick={() => focusCamera(cam)}
                     >
                       <div className="hotspot-thumb">
-                        <img src={cam.latestCropUrl} alt="" loading="lazy" />
+                        {cam.latestCropUrl ? (
+                          <img src={cam.latestCropUrl} alt="" loading="lazy" />
+                        ) : (
+                          <span className="map-thumb-placeholder" aria-label="Hidden for privacy">
+                            <svg
+                              width="14"
+                              height="14"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.75"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              aria-hidden="true"
+                            >
+                              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                            </svg>
+                          </span>
+                        )}
                       </div>
                       <div className="hotspot-info">
                         <div className="loc-title">

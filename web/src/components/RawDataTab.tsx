@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AssetsPayload,
   CandidateRecord,
-  FrameRecord,
   PagedResponse,
   SummaryPayload,
   TimeZoneKey,
@@ -32,26 +31,9 @@ interface RawDataTabProps {
     index: number,
     initialMode?: MediaSourceMode
   ) => void;
-  onOpenFrameLightbox: (items: FrameRecord[], index: number) => void;
 }
 
 const CAND_PAGE_SIZE = 50;
-const FRAME_PAGE_SIZE = 24;
-
-function strokeForFrameCand(verdict: string | null): string {
-  switch (verdict) {
-    case 'confirmed_cybercab':
-      return '#10b981';
-    case 'possible_needs_review':
-      return '#f59e0b';
-    case 'not_cybercab':
-      return '#ef4444';
-    case 'unidentifiable':
-      return '#38bdf8';
-    default:
-      return '#64748b';
-  }
-}
 
 export function RawDataTab({
   summary,
@@ -60,9 +42,8 @@ export function RawDataTab({
   selectedCandidateId,
   onSelectCandidateId,
   onOpenCandidateLightbox,
-  onOpenFrameLightbox,
 }: RawDataTabProps) {
-  const [subView, setSubView] = useState<'candidates' | 'frames' | 'assets'>('candidates');
+  const [subView, setSubView] = useState<'candidates' | 'assets'>('candidates');
 
   // Candidates state
   const [verdict, setVerdict] = useState<string>('confirmed_cybercab');
@@ -80,16 +61,6 @@ export function RawDataTab({
   const [mediaMode, setMediaMode] = useState<MediaSourceMode>('crop');
   const [showJson, setShowJson] = useState(false);
   const [copied, setCopied] = useState(false);
-
-  // Frames state
-  const [frameFilter, setFrameFilter] = useState<'all' | 'hasCandidates' | 'onlyWithHits'>('all');
-  const [frameSearchInput, setFrameSearchInput] = useState('');
-  const [frameSearch, setFrameSearch] = useState('');
-  const [frameOffset, setFrameOffset] = useState(0);
-  const [frameData, setFrameData] = useState<PagedResponse<FrameRecord> | null>(null);
-  const [frameLoading, setFrameLoading] = useState(false);
-  const [frameShowBoxes, setFrameShowBoxes] = useState(true);
-  const frameReqIdRef = useRef(0);
   const autoSelectFirstRef = useRef(false);
 
   // Assets state
@@ -106,14 +77,6 @@ export function RawDataTab({
     }, 220);
     return () => window.clearTimeout(id);
   }, [searchInput, search]);
-
-  useEffect(() => {
-    const id = window.setTimeout(() => {
-      setFrameSearch(frameSearchInput.trim());
-      setFrameOffset(0);
-    }, 220);
-    return () => window.clearTimeout(id);
-  }, [frameSearchInput]);
 
   const fetchCandidates = useCallback(async () => {
     try {
@@ -151,7 +114,7 @@ export function RawDataTab({
     }
   }, [subView, fetchCandidates]);
 
-  // Fetch specific selected candidate if jumped from Sightings tab and not on current page
+  // Fetch specific selected candidate if jumped from Map tab and not on current page
   useEffect(() => {
     if (!selectedCandidateId) return;
     const inPage = candData?.items.find((c) => c.candidateId === selectedCandidateId);
@@ -178,41 +141,6 @@ export function RawDataTab({
       onSelectCandidateId(candData.items[0].candidateId);
     }
   }, [selectedCandidateId, activeDetail, candData, onSelectCandidateId]);
-
-  const fetchFrames = useCallback(async (signal?: AbortSignal) => {
-    const reqId = ++frameReqIdRef.current;
-    try {
-      setFrameLoading(true);
-      const params = new URLSearchParams({
-        limit: String(FRAME_PAGE_SIZE),
-        offset: String(frameOffset),
-      });
-      if (frameFilter === 'hasCandidates') params.set('hasCandidates', 'true');
-      if (frameFilter === 'onlyWithHits') params.set('onlyWithHits', 'true');
-      if (frameSearch) params.set('q', frameSearch);
-      const res = await fetch(`/api/frames?${params.toString()}`, { signal });
-      if (!res.ok) throw new Error('Failed to load frames');
-      const payload = (await res.json()) as PagedResponse<FrameRecord>;
-      if (reqId === frameReqIdRef.current) {
-        setFrameData(payload);
-      }
-    } catch (err) {
-      if ((err as Error)?.name !== 'AbortError' && reqId === frameReqIdRef.current) {
-        setFrameData(null);
-      }
-    } finally {
-      if (!signal?.aborted && reqId === frameReqIdRef.current) {
-        setFrameLoading(false);
-      }
-    }
-  }, [frameOffset, frameFilter, frameSearch, refreshTick]);
-
-  useEffect(() => {
-    if (subView !== 'frames') return;
-    const ctrl = new AbortController();
-    void fetchFrames(ctrl.signal);
-    return () => ctrl.abort();
-  }, [subView, fetchFrames]);
 
   useEffect(() => {
     if (subView !== 'assets') return;
@@ -295,20 +223,11 @@ export function RawDataTab({
             <button
               type="button"
               role="tab"
-              aria-selected={subView === 'frames'}
-              className={`btn btn-xs${subView === 'frames' ? ' btn-toggle-on' : ''}`}
-              onClick={() => setSubView('frames')}
-            >
-              Full Raw Frames
-            </button>
-            <button
-              type="button"
-              role="tab"
               aria-selected={subView === 'assets'}
               className={`btn btn-xs${subView === 'assets' ? ' btn-toggle-on' : ''}`}
               onClick={() => setSubView('assets')}
             >
-              Seeds &amp; Models
+              Models &amp; Manifests
             </button>
           </div>
 
@@ -330,8 +249,8 @@ export function RawDataTab({
                 <option value="possible_needs_review">Human Review</option>
                 <option value="unidentifiable">Unidentifiable</option>
                 <option value="not_cybercab">Rejected</option>
-                <option value="queued">Queued ≥ 0.28</option>
-                <option value="below_gate">Below Gate &lt; 0.28</option>
+                <option value="queued">Queued ≥ 0.32</option>
+                <option value="below_gate">Below Gate &lt; 0.32</option>
               </select>
 
               <select
@@ -363,7 +282,7 @@ export function RawDataTab({
                 aria-label="Minimum heuristic score"
               >
                 <option value="0">Color: All</option>
-                <option value="0.28">Color: ≥ 0.28</option>
+                <option value="0.32">Color: ≥ 0.32</option>
                 <option value="0.5">Color: ≥ 0.50</option>
                 <option value="0.75">Color: ≥ 0.75</option>
               </select>
@@ -394,70 +313,15 @@ export function RawDataTab({
               />
             </>
           )}
-
-          {subView === 'frames' && (
-            <>
-              <div className="seg-group">
-                <button
-                  type="button"
-                  className={`btn btn-xs${frameFilter === 'all' ? ' btn-toggle-on' : ''}`}
-                  onClick={() => {
-                    setFrameFilter('all');
-                    setFrameOffset(0);
-                  }}
-                >
-                  All Frames
-                </button>
-                <button
-                  type="button"
-                  className={`btn btn-xs${frameFilter === 'hasCandidates' ? ' btn-toggle-on' : ''}`}
-                  onClick={() => {
-                    setFrameFilter('hasCandidates');
-                    setFrameOffset(0);
-                  }}
-                >
-                  With Candidates
-                </button>
-                <button
-                  type="button"
-                  className={`btn btn-xs${frameFilter === 'onlyWithHits' ? ' btn-toggle-on' : ''}`}
-                  onClick={() => {
-                    setFrameFilter('onlyWithHits');
-                    setFrameOffset(0);
-                  }}
-                >
-                  With Hits
-                </button>
-              </div>
-              <input
-                type="search"
-                className="search-input"
-                value={frameSearchInput}
-                onChange={(e) => setFrameSearchInput(e.target.value)}
-                placeholder="Search camera ID or street…"
-                aria-label="Search frames"
-              />
-              <button
-                type="button"
-                className={`btn btn-xs${frameShowBoxes ? ' btn-toggle-on' : ''}`}
-                onClick={() => setFrameShowBoxes((v) => !v)}
-              >
-                BBoxes
-              </button>
-            </>
-          )}
         </div>
 
         <div className="filter-group">
           {subView === 'candidates' && (
             <span className="result-count">{formatNumber(candTotal)} candidates</span>
           )}
-          {subView === 'frames' && frameData && (
-            <span className="result-count">{formatNumber(frameData.total)} frames</span>
-          )}
           {subView === 'assets' && assets && (
             <span className="result-count">
-              {assets.seedPositives.length} seeds · {assets.models.length} models
+              {assets.models.length} models · {assets.humanLabelCount} labels
             </span>
           )}
         </div>
@@ -508,7 +372,25 @@ export function RawDataTab({
                         }}
                       >
                         <div className="raw-thumb">
-                          <img src={item.cropUrl} alt="" loading="lazy" />
+                          {item.cropUrl ? (
+                            <img src={item.cropUrl} alt="" loading="lazy" />
+                          ) : (
+                            <span className="raw-thumb-placeholder" aria-label="Hidden for privacy">
+                              <svg
+                                width="14"
+                                height="14"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="1.75"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                aria-hidden="true"
+                              >
+                                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                              </svg>
+                            </span>
+                          )}
                         </div>
                         <div className="raw-cell-stack">
                           <span className="mono text-primary">
@@ -617,13 +499,6 @@ export function RawDataTab({
                       </button>
                       <button
                         type="button"
-                        className={`btn btn-xs${mediaMode === 'raw' ? ' btn-toggle-on' : ''}`}
-                        onClick={() => setMediaMode('raw')}
-                      >
-                        Raw + BBox
-                      </button>
-                      <button
-                        type="button"
                         className={`btn btn-xs${mediaMode === 'context' ? ' btn-toggle-on' : ''}`}
                         disabled={!activeDetail.hasContext}
                         onClick={() => setMediaMode('context')}
@@ -639,7 +514,6 @@ export function RawDataTab({
                   <CandidateImage
                     candidate={activeDetail}
                     mode={mediaMode}
-                    showBox
                     onClick={() =>
                       onOpenCandidateLightbox(
                         activeIdx >= 0 ? candItems : [activeDetail],
@@ -789,103 +663,7 @@ export function RawDataTab({
         </>
       )}
 
-      {/* Sub-view 2: Raw Full Frames Gallery */}
-      {subView === 'frames' && (
-        <>
-          {frameLoading && !frameData ? (
-            <div className="panel empty-state">Loading raw Austin CCTV frames…</div>
-          ) : !frameData || frameData.items.length === 0 ? (
-            <div className="panel empty-state">No frames match the current filter.</div>
-          ) : (
-            <div className="image-grid">
-              {frameData.items.map((frame, idx) => (
-                <article key={frame.frameId} className="panel grid-card">
-                  <button
-                    type="button"
-                    className="media-frame ratio-16-9 clickable"
-                    onClick={() => onOpenFrameLightbox(frameData.items, idx)}
-                  >
-                    <img
-                      src={frame.rawUrl}
-                      alt={`Camera ${frame.cameraId} — ${frame.locationName}`}
-                      className="media-img-cover"
-                      loading="lazy"
-                    />
-                    {frameShowBoxes && frame.candidates.length > 0 && (
-                      <svg className="media-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
-                        {frame.candidates.map((c) =>
-                          c.normBbox ? (
-                            <rect
-                              key={c.candidateId}
-                              x={c.normBbox.x}
-                              y={c.normBbox.y}
-                              width={c.normBbox.w}
-                              height={c.normBbox.h}
-                              fill="none"
-                              stroke={strokeForFrameCand(c.vlmVerdict)}
-                              strokeWidth={c.vlmVerdict === 'confirmed_cybercab' ? 0.5 : 0.28}
-                            />
-                          ) : null
-                        )}
-                      </svg>
-                    )}
-                  </button>
-                  <div className="grid-card-body">
-                    <div className="grid-card-top">
-                      <span className="cam-chip">CAM {frame.cameraId}</span>
-                      <div className="badge-row">
-                        {frame.hitCount > 0 && (
-                          <span className="badge badge-green">
-                            {frame.hitCount} HIT{frame.hitCount > 1 ? 'S' : ''}
-                          </span>
-                        )}
-                        <span className="badge badge-muted">
-                          {frame.candidateCount} cand
-                        </span>
-                      </div>
-                    </div>
-                    <div className="intersection-text">{frame.locationName}</div>
-                    <div className="loc-meta mono">
-                      <span>{formatTimestamp(frame.capturedAt, timezone)}</span>
-                      <span>·</span>
-                      <span>{frame.width}×{frame.height}</span>
-                      <span>·</span>
-                      <span>{frame.vehicleCount ?? 0} veh</span>
-                    </div>
-                  </div>
-                </article>
-              ))}
-            </div>
-          )}
-
-          {frameData && frameData.total > FRAME_PAGE_SIZE && (
-            <div className="pagination-bar">
-              <button
-                type="button"
-                className="btn btn-xs"
-                disabled={frameOffset <= 0}
-                onClick={() => setFrameOffset((o) => Math.max(0, o - FRAME_PAGE_SIZE))}
-              >
-                ‹ Previous
-              </button>
-              <span className="mono text-secondary sm">
-                Showing {frameOffset + 1}–{Math.min(frameData.total, frameOffset + frameData.items.length)}{' '}
-                of {formatNumber(frameData.total)}
-              </span>
-              <button
-                type="button"
-                className="btn btn-xs"
-                disabled={frameOffset + FRAME_PAGE_SIZE >= frameData.total}
-                onClick={() => setFrameOffset((o) => o + FRAME_PAGE_SIZE)}
-              >
-                Next ›
-              </button>
-            </div>
-          )}
-        </>
-      )}
-
-      {/* Sub-view 3: Seeds, Models & Recent Manifests */}
+      {/* Sub-view 2: Models & Recent Manifests */}
       {subView === 'assets' && (
         <div className="assets-layout">
           {assetsLoading && !assets ? (
@@ -895,20 +673,15 @@ export function RawDataTab({
               <div className="panel assets-section">
                 <div className="assets-head">
                   <span className="stat-label">
-                    NIGHT SEED POSITIVES ({assets.seedPositives.length})
+                    TRAINING ASSETS ({assets.seedCount ?? 0} private night seeds ·{' '}
+                    {assets.humanLabelCount} human labels)
                   </span>
                 </div>
-                <div className="seed-grid">
-                  {assets.seedPositives.map((s) => (
-                    <div key={s.fileName} className="seed-card">
-                      <img src={s.url} alt={s.fileName} loading="lazy" />
-                      <div className="seed-meta mono">
-                        <span>{s.fileName}</span>
-                        <span className="text-muted">{formatBytes(s.sizeBytes)}</span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+                <p className="assets-privacy-note">
+                  Raw training seed imagery and full intersection frames are stored privately in GCS
+                  and disabled from public serving to comply with City of Austin Open Data privacy
+                  terms. Only plate-blurred confirmed Cybercab sightings are exposed publicly.
+                </p>
               </div>
 
               <div className="assets-two-col">

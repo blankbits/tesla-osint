@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { CandidateRecord, FrameRecord, SummaryPayload, TimeZoneKey } from './types/osint';
+import type { CandidateRecord, SummaryPayload, TimeZoneKey } from './types/osint';
 import { TopBar, type AppTab } from './components/TopBar';
 import { MapTab } from './components/MapTab';
 import { RawDataTab } from './components/RawDataTab';
@@ -84,10 +84,6 @@ export default function App() {
     []
   );
 
-  const handleOpenFrameLightbox = useCallback((items: FrameRecord[], index: number) => {
-    setLightbox({ kind: 'frame', items, index });
-  }, []);
-
   return (
     <div className="app-shell">
       <TopBar
@@ -116,7 +112,6 @@ export default function App() {
             selectedCandidateId={selectedCandidateId}
             onSelectCandidateId={setSelectedCandidateId}
             onOpenCandidateLightbox={handleOpenCandidateLightbox}
-            onOpenFrameLightbox={handleOpenFrameLightbox}
           />
         ) : (
           <MapTab
@@ -130,8 +125,35 @@ export default function App() {
       </main>
 
       <footer className="app-footer">
-        <span>City of Austin Open Data</span>
-        <span className="mono">
+        <div className="footer-legal">
+          <div>
+            Data source:{' '}
+            <strong>City of Austin — Austin Transportation and Public Works Department</strong>{' '}
+            (
+            <a
+              href="https://data.austintexas.gov/d/b4k4-adkb"
+              target="_blank"
+              rel="noreferrer"
+            >
+              Traffic Cameras Dataset b4k4-adkb
+            </a>
+            {' · '}
+            <a
+              href="https://data.austintexas.gov/stories/s/ranj-cccq"
+              target="_blank"
+              rel="noreferrer"
+            >
+              Open Data Terms of Use
+            </a>
+            )
+          </div>
+          <div className="footer-disclaimer">
+            Independent research project — not affiliated with or endorsed by the City of Austin or
+            Tesla; data provided as-is for informational purposes only. Public media is restricted
+            to confirmed Cybercab sightings with automatic plate-region &amp; bystander blurring.
+          </div>
+        </div>
+        <span className="mono footer-sync">
           {summary?.frames.maxCapturedAt
             ? `Latest frame: ${formatTimestamp(summary.frames.maxCapturedAt, timezone)} ${timezone}`
             : 'Connecting…'}
@@ -146,11 +168,7 @@ export default function App() {
           onNavigate={(nextIndex) =>
             setLightbox((prev) => (prev ? { ...prev, index: nextIndex } : null))
           }
-          onInspectInRaw={
-            activeTab === 'map' || lightbox.kind === 'frame'
-              ? handleInspectInPipeline
-              : undefined
-          }
+          onInspectInRaw={activeTab === 'map' ? handleInspectInPipeline : undefined}
         />
       )}
 
