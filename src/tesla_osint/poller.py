@@ -142,6 +142,7 @@ class PollStats:
     requested: int = 0
     saved: int = 0
     skipped_unexpired: int = 0
+    skipped_backoff: int = 0
     not_modified: int = 0
     unchanged_hash: int = 0
     placeholders_filtered: int = 0
@@ -209,9 +210,11 @@ async def poll_once(
     client: httpx.AsyncClient | None = None,
     limiter: SlidingWindowRateLimiter | None = None,
     now_fn: Callable[[], float] = time.time,
+    upload_raw: bool | None = None,
 ) -> PollStats:
     """Execute one polite poll cycle across the given cameras."""
     settings.ensure_dirs()
+    should_upload_raw = settings.upload_raw_frames if upload_raw is None else upload_raw
     stats = PollStats(total_cameras=len(cameras))
     if not cameras:
         return stats
@@ -246,6 +249,11 @@ async def poll_once(
 
         now = now_fn()
         state = store.get_camera_state(cam.camera_id)
+
+        # Skip cameras currently backed off after repeated placeholder responses
+        if state.backoff_until is not None and state.backoff_until > now:
+            stats.skipped_backoff += 1
+            return
 
         # Skip cameras whose cached Expires header is still in the future
         if (
@@ -316,6 +324,8 @@ async def poll_once(
                 if expires_at is not None:
                     state.expires_at = expires_at
                 state.consecutive_errors = 0
+                state.consecutive_placeholders = 0
+                state.backoff_until = None
                 store.upsert_camera_state(state)
                 return
 
@@ -340,9 +350,15 @@ async def poll_once(
 
             if store.is_known_placeholder(sha):
                 stats.placeholders_filtered += 1
+                state.consecutive_placeholders += 1
+                if state.consecutive_placeholders >= settings.placeholder_backoff_threshold:
+                    state.backoff_until = poll_ts + float(settings.placeholder_backoff_sec)
                 store.register_placeholder(sha, note="known_placeholder_hit")
                 store.upsert_camera_state(state)
                 return
+
+            state.consecutive_placeholders = 0
+            state.backoff_until = None
 
             if state.last_sha256 and sha == state.last_sha256:
                 stats.unchanged_hash += 1
@@ -388,6 +404,11 @@ async def poll_once(
     for item in fetched:
         if item.sha256 in batch_placeholders:
             stats.placeholders_filtered += 1
+            cam_state = store.get_camera_state(item.camera.camera_id)
+            cam_state.consecutive_placeholders += 1
+            if cam_state.consecutive_placeholders >= settings.placeholder_backoff_threshold:
+                cam_state.backoff_until = item.captured_at + float(settings.placeholder_backoff_sec)
+            store.upsert_camera_state(cam_state)
             continue
 
         try:
@@ -403,7 +424,8 @@ async def poll_once(
         full_path.write_bytes(item.data)
 
         obj_path = f"raw/{rel.as_posix()}"
-        upload_items.append((obj_path, item.data, "image/jpeg"))
+        if should_upload_raw:
+            upload_items.append((obj_path, item.data, "image/jpeg"))
         frame_id = f"{item.camera.camera_id}_{int(item.captured_at)}_{item.sha256[:8]}"
         pending_frames.append(
             {

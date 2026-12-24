@@ -27,7 +27,7 @@ COPY pyproject.toml README.md ./
 COPY src/ ./src/
 COPY scripts/ ./scripts/
 
-RUN pip install ".[detect,gcp,vlm]" && \
+RUN pip install ".[detect,gcp,vlm]" "transformers>=4.45" && \
     mkdir -p /app/models && \
     python -c "from ultralytics import YOLO; YOLO('/app/models/yolo11n.pt')"
 
@@ -54,8 +54,8 @@ COPY README.md ./
 COPY scripts/ ./scripts/
 COPY assets/ ./assets/
 
-# Run as non-root user
-RUN useradd --create-home --shell /bin/bash appuser && \
+# Run as non-root user with fixed UID 1000 matching COS persistent data dir
+RUN useradd --uid 1000 --create-home --shell /bin/bash appuser && \
     mkdir -p /app/data && \
     chown -R appuser:appuser /app
 USER appuser

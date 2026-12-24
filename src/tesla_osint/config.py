@@ -46,11 +46,17 @@ class Settings(BaseSettings):
     circuit_breaker_429_pause_sec: int = Field(default=300, ge=30, le=3600)
     circuit_breaker_5xx_threshold: int = Field(default=5, ge=2, le=50)
     catalog_max_age_hours: float = Field(default=24.0, gt=0.0)
+    placeholder_backoff_threshold: int = Field(default=3, ge=1, le=20)
+    placeholder_backoff_sec: int = Field(default=3600, ge=300, le=86400)
 
-    # Storage & GCP
+    # Storage, retention & GCP
     data_dir: Path = Path("data")
     gcs_bucket: str | None = None
     gcs_upload_workers: int = Field(default=12, ge=1, le=32)
+    upload_raw_frames: bool = True
+    raw_retention_hours: float = Field(default=24.0, ge=1.0, le=720.0)
+    raw_downsample_rate: float = Field(default=0.02, ge=0.0, le=1.0)
+    disk_high_water_pct: float = Field(default=85.0, ge=50.0, le=98.0)
     gcp_project: str = "tesla-osint"
     gcp_region: str = "us-east1"
     vertex_location: str = "global"
@@ -64,6 +70,7 @@ class Settings(BaseSettings):
     daytime_luma_threshold: float = Field(default=65.0, ge=0.0, le=255.0)
     min_heuristic_upload: float = Field(default=0.18, ge=0.0, le=1.0)
     neg_sample_rate: float = Field(default=0.02, ge=0.0, le=1.0)
+    stage2_model_path: Path | None = None
 
     # VLM defaults (gemini-2.5-flash-lite retired Oct 2026)
     gemini_screen_model: str = "gemini-3.5-flash-lite"

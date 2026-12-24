@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -182,12 +182,62 @@ def train_embedding_classifier(
     if val_recs:
         x_val, y_val = _xy(val_recs)
         val_probs = clf.predict_proba(x_val)[:, 1]
-        metrics_out["val"] = compute_metrics(y_val.tolist(), val_probs.tolist()).__dict__
+        metrics_out["val"] = asdict(compute_metrics(y_val.tolist(), val_probs.tolist()))
     if test_recs:
         x_test, y_test = _xy(test_recs)
         test_probs = clf.predict_proba(x_test)[:, 1]
-        metrics_out["test"] = compute_metrics(y_test.tolist(), test_probs.tolist()).__dict__
+        metrics_out["test"] = asdict(compute_metrics(y_test.tolist(), test_probs.tolist()))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump({"backbone": backbone_name, "classifier": clf, "metrics": metrics_out}, output_path)
     return metrics_out
+
+
+class Stage2Scorer:
+    """Lazy-loaded Stage-2 embedding classifier for scoring candidate crops."""
+
+    def __init__(self, model_path: Path) -> None:
+        self.model_path = model_path
+        self._backbone: EmbeddingBackbone | None = None
+        self._classifier: Any = None
+
+    def _load(self) -> None:
+        if self._classifier is not None and self._backbone is not None:
+            return
+        import joblib
+
+        bundle = joblib.load(self.model_path)
+        self._backbone = EmbeddingBackbone(model_name=str(bundle["backbone"]))
+        self._classifier = bundle["classifier"]
+
+    def score_paths(self, paths: Sequence[Path], batch_size: int = 16) -> list[float]:
+        """Return positive-class probability scores for each crop path."""
+        if not paths:
+            return []
+        self._load()
+        assert self._backbone is not None and self._classifier is not None
+        x = self._backbone.encode_paths(paths, batch_size=batch_size)
+        if x.size == 0:
+            return []
+        probs = self._classifier.predict_proba(x)[:, 1]
+        return [round(float(p), 4) for p in probs]
+
+
+def score_unscored_candidates(
+    store: Any,
+    model_path: Path,
+    *,
+    limit: int = 200,
+    scorer: Stage2Scorer | None = None,
+) -> int:
+    """Score up to `limit` candidates lacking embedding_score using a trained Stage-2 model."""
+    rows = store.get_unscored_candidates(limit=limit)
+    valid = [(str(r["candidate_id"]), Path(str(r["crop_path"]))) for r in rows]
+    valid = [(cid, p) for cid, p in valid if p.exists()]
+    if not valid:
+        return 0
+    active_scorer = scorer or Stage2Scorer(model_path)
+    scores = active_scorer.score_paths([p for _, p in valid])
+    for (cid, _), score in zip(valid, scores, strict=False):
+        store.update_candidate_embedding_score(cid, score)
+    return len(scores)

@@ -22,6 +22,8 @@ class CameraState:
     last_sha256: str | None = None
     last_poll_at: float | None = None
     consecutive_errors: int = 0
+    consecutive_placeholders: int = 0
+    backoff_until: float | None = None
 
 
 class StateStore:
@@ -35,6 +37,7 @@ class StateStore:
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA foreign_keys=ON;")
         self._init_schema()
+        self._migrate_schema()
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -46,7 +49,9 @@ class StateStore:
                 expires_at REAL,
                 last_sha256 TEXT,
                 last_poll_at REAL,
-                consecutive_errors INTEGER NOT NULL DEFAULT 0
+                consecutive_errors INTEGER NOT NULL DEFAULT 0,
+                consecutive_placeholders INTEGER NOT NULL DEFAULT 0,
+                backoff_until REAL
             );
 
             CREATE TABLE IF NOT EXISTS known_placeholders (
@@ -68,7 +73,8 @@ class StateStore:
                 is_daytime INTEGER NOT NULL,
                 local_path TEXT NOT NULL,
                 gcs_uri TEXT,
-                vehicle_count INTEGER
+                vehicle_count INTEGER,
+                retention_state TEXT NOT NULL DEFAULT 'local'
             );
             CREATE INDEX IF NOT EXISTS idx_frames_camera ON frames(camera_id);
             CREATE INDEX IF NOT EXISTS idx_frames_sha ON frames(sha256);
@@ -99,6 +105,38 @@ class StateStore:
         )
         self._conn.commit()
 
+    def _migrate_schema(self) -> None:
+        """Idempotently add newer columns to legacy SQLite state databases."""
+        cam_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(camera_state)").fetchall()
+        }
+        if "consecutive_placeholders" not in cam_cols:
+            self._conn.execute(
+                "ALTER TABLE camera_state "
+                "ADD COLUMN consecutive_placeholders INTEGER NOT NULL DEFAULT 0"
+            )
+        if "backoff_until" not in cam_cols:
+            self._conn.execute("ALTER TABLE camera_state ADD COLUMN backoff_until REAL")
+
+        frame_cols = {
+            str(r["name"]) for r in self._conn.execute("PRAGMA table_info(frames)").fetchall()
+        }
+        if "retention_state" not in frame_cols:
+            self._conn.execute(
+                "ALTER TABLE frames ADD COLUMN retention_state TEXT NOT NULL DEFAULT 'local'"
+            )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_frames_retention_captured "
+            "ON frames(retention_state, captured_at)"
+        )
+        self._conn.commit()
+
+    def checkpoint(self) -> None:
+        """Flush WAL contents into the main SQLite file before GCS snapshot uploads."""
+        self._conn.commit()
+        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+
     def close(self) -> None:
         self._conn.close()
 
@@ -123,6 +161,8 @@ class StateStore:
             last_sha256=row["last_sha256"],
             last_poll_at=row["last_poll_at"],
             consecutive_errors=int(row["consecutive_errors"]),
+            consecutive_placeholders=int(row["consecutive_placeholders"] or 0),
+            backoff_until=row["backoff_until"],
         )
 
     def upsert_camera_state(self, state: CameraState) -> None:
@@ -130,15 +170,18 @@ class StateStore:
             """
             INSERT INTO camera_state (
                 camera_id, etag, last_modified, expires_at,
-                last_sha256, last_poll_at, consecutive_errors
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                last_sha256, last_poll_at, consecutive_errors,
+                consecutive_placeholders, backoff_until
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(camera_id) DO UPDATE SET
                 etag = excluded.etag,
                 last_modified = excluded.last_modified,
                 expires_at = excluded.expires_at,
                 last_sha256 = excluded.last_sha256,
                 last_poll_at = excluded.last_poll_at,
-                consecutive_errors = excluded.consecutive_errors
+                consecutive_errors = excluded.consecutive_errors,
+                consecutive_placeholders = excluded.consecutive_placeholders,
+                backoff_until = excluded.backoff_until
             """,
             (
                 state.camera_id,
@@ -148,6 +191,8 @@ class StateStore:
                 state.last_sha256,
                 state.last_poll_at,
                 state.consecutive_errors,
+                state.consecutive_placeholders,
+                state.backoff_until,
             ),
         )
         self._conn.commit()
@@ -249,6 +294,75 @@ class StateStore:
             (vehicle_count, frame_id),
         )
         self._conn.commit()
+
+    def get_frames_older_than(
+        self, cutoff_ts: float, limit: int = 5000
+    ) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT f.*,
+                   EXISTS (
+                       SELECT 1 FROM candidates c
+                       WHERE c.frame_id = f.frame_id
+                         AND (
+                             c.vlm_verdict IN ('confirmed_cybercab', 'possible_needs_review')
+                             OR c.human_label IS NOT NULL
+                         )
+                   ) AS has_protected_candidate
+            FROM frames f
+            WHERE f.captured_at < ? AND f.retention_state = 'local'
+            ORDER BY f.captured_at ASC
+            LIMIT ?
+            """,
+            (cutoff_ts, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_oldest_unprotected_local_frames(self, limit: int = 1000) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT f.*
+            FROM frames f
+            WHERE f.retention_state = 'local'
+              AND NOT EXISTS (
+                  SELECT 1 FROM candidates c
+                  WHERE c.frame_id = f.frame_id
+                    AND (
+                        c.vlm_verdict IN ('confirmed_cybercab', 'possible_needs_review')
+                        OR c.human_label IS NOT NULL
+                    )
+              )
+            ORDER BY f.captured_at ASC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_frame_retention(
+        self, frame_id: str, retention_state: str, gcs_uri: str | None = None
+    ) -> None:
+        self._conn.execute(
+            """
+            UPDATE frames
+            SET retention_state = ?, gcs_uri = COALESCE(?, gcs_uri)
+            WHERE frame_id = ?
+            """,
+            (retention_state, gcs_uri, frame_id),
+        )
+        self._conn.commit()
+
+    def get_unscored_candidates(self, limit: int = 200) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM candidates
+            WHERE embedding_score IS NULL
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     # --- Candidates ---
     def insert_candidate(

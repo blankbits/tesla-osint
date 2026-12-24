@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import signal
 import time
 from collections import Counter
 from datetime import UTC, datetime
@@ -16,9 +17,14 @@ from rich.table import Table
 
 from tesla_osint.catalog import fetch_catalog, filter_cameras, load_catalog, save_catalog
 from tesla_osint.config import GEOFENCES, Settings
-from tesla_osint.detector import process_unprocessed_frames
-from tesla_osint.embeddings import train_embedding_classifier
-from tesla_osint.poller import poll_once
+from tesla_osint.detector import VehicleDetector, process_unprocessed_frames
+from tesla_osint.embeddings import (
+    Stage2Scorer,
+    score_unscored_candidates,
+    train_embedding_classifier,
+)
+from tesla_osint.poller import SlidingWindowRateLimiter, poll_once
+from tesla_osint.retention import sweep_raw_retention
 from tesla_osint.review import generate_review_html
 from tesla_osint.storage import (
     StateStore,
@@ -339,6 +345,8 @@ def import_labels_cmd(
     with StateStore(settings.db_path) as store:
         updated = store.update_candidate_human_labels(raw)
         summary = store.get_stats_summary()
+        if push_gcs:
+            store.checkpoint()
 
     if push_gcs:
         upload_file_if_configured(
@@ -349,6 +357,28 @@ def import_labels_cmd(
         )
     console.print(f"[green]Updated {updated} candidate labels.[/green]")
     console.print(f"Human label counts: {json.dumps(summary['human_labels'])}")
+
+
+@app.command("prune-raw")
+def prune_raw_cmd(
+    retention_hours: float | None = typer.Option(None, "--retention-hours", min=1.0),
+    downsample_rate: float | None = typer.Option(None, "--downsample-rate", min=0.0, max=1.0),
+    disk_high_water_pct: float | None = typer.Option(
+        None, "--disk-high-water-pct", min=50.0, max=98.0
+    ),
+) -> None:
+    """Keep all raw frames newer than retention_hours, then archive hits + downsample & prune."""
+    settings = Settings()
+    settings.ensure_dirs()
+    with StateStore(settings.db_path) as store:
+        summary = sweep_raw_retention(
+            settings,
+            store,
+            retention_hours=retention_hours,
+            downsample_rate=downsample_rate,
+            disk_high_water_pct=disk_high_water_pct,
+        )
+    console.print_json(data=summary)
 
 
 @app.command("run-cycle")
@@ -458,6 +488,7 @@ def run_cycle_cmd(
 
         top = store.get_top_candidates(limit=5, prioritize_hits=True)
         known_placeholders = store.count_placeholders()
+        store.checkpoint()
 
     manifest = {
         "cycle_ts": cycle_ts,
@@ -501,6 +532,258 @@ def run_cycle_cmd(
     )
 
     console.print_json(data=manifest)
+
+
+@app.command("daemon")
+def daemon_cmd(
+    geofence: str | None = typer.Option("austin_metro", "--geofence"),
+    max_cameras: int | None = typer.Option(None, "--max-cameras"),
+    interval_sec: int = typer.Option(300, "--interval-sec", min=60),
+    yolo_imgsz: int = typer.Option(960, "--yolo-imgsz", min=320, max=2560),
+    min_heuristic: float = typer.Option(0.18, "--min-heuristic", min=0.0, max=1.0),
+    neg_sample_rate: float = typer.Option(0.02, "--neg-sample-rate", min=0.0, max=1.0),
+    upload_raw: bool = typer.Option(False, "--upload-raw/--no-upload-raw"),
+    raw_retention_hours: float = typer.Option(24.0, "--raw-retention-hours", min=1.0),
+    raw_downsample_rate: float = typer.Option(0.02, "--raw-downsample-rate", min=0.0, max=1.0),
+    verify: bool = typer.Option(True, "--verify/--no-verify"),
+    verify_provider: Literal["gemini", "anthropic", "dry-run"] = typer.Option(
+        "gemini", "--verify-provider"
+    ),
+    verify_min_heuristic: float = typer.Option(0.30, "--verify-min-heuristic", min=0.0, max=1.0),
+    max_verify: int = typer.Option(20, "--max-verify", min=0, max=50),
+    stage2_model: Path | None = typer.Option(None, "--stage2-model"),
+    review_every_cycles: int = typer.Option(6, "--review-every-cycles", min=0),
+    review_limit: int = typer.Option(80, "--review-limit", min=10),
+    retention_every_cycles: int = typer.Option(12, "--retention-every-cycles", min=1),
+    exemplar_dir: Path | None = typer.Option(None, "--exemplar-dir"),
+    max_cycles: int = typer.Option(0, "--max-cycles", min=0),
+) -> None:
+    """Continuous worker loop for Spot GCE VMs with 24h local raw retention & graceful shutdown."""
+    from tesla_osint.verifier import load_exemplars
+
+    settings = Settings()
+    settings.ensure_dirs()
+    stop_requested = False
+
+    def _handle_stop(_signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+
+    # Seed persistent volume from GCS on first boot
+    if not settings.db_path.exists():
+        download_file_if_configured(settings.gcs_bucket, "state/state.db", settings.db_path)
+    if not settings.catalog_path.exists():
+        download_file_if_configured(settings.gcs_bucket, "state/catalog.json", settings.catalog_path)
+
+    resolved_exemplar_dir = exemplar_dir
+    if resolved_exemplar_dir is None:
+        default_ex = Path("assets/exemplars")
+        if default_ex.exists() and load_exemplars(default_ex):
+            resolved_exemplar_dir = default_ex
+    exemplars_used = len(load_exemplars(resolved_exemplar_dir))
+
+    model_path = stage2_model or settings.stage2_model_path
+    scorer = Stage2Scorer(model_path) if model_path and model_path.exists() else None
+    detector = VehicleDetector(
+        weights=settings.yolo_weights,
+        imgsz=yolo_imgsz,
+        conf=settings.yolo_conf,
+    )
+    limiter = SlidingWindowRateLimiter(
+        max_requests_per_5min=settings.max_requests_per_5min,
+        max_rps=settings.max_rps,
+        jitter_ms_min=settings.jitter_ms_min,
+        jitter_ms_max=settings.jitter_ms_max,
+    )
+
+    cycle_idx = 0
+    with StateStore(settings.db_path) as store:
+        while not stop_requested:
+            cycle_start = time.monotonic()
+            cycle_ts = int(time.time())
+            dt = datetime.fromtimestamp(cycle_ts, tz=UTC)
+            cycle_idx += 1
+
+            cameras = _load_or_sync_catalog(settings)
+            selected = filter_cameras(cameras, geofence=geofence, limit=max_cameras)
+            if not selected:
+                console.print("[yellow]No cameras matched the filter; stopping daemon.[/yellow]")
+                break
+
+            poll_stats = asyncio.run(
+                poll_once(
+                    selected,
+                    settings,
+                    store,
+                    limiter=limiter,
+                    upload_raw=upload_raw,
+                )
+            )
+
+            detect_summary: dict[str, int] = {}
+            if not poll_stats.circuit_breaker_tripped and not stop_requested:
+                detect_summary = process_unprocessed_frames(
+                    settings,
+                    store,
+                    detector=detector,
+                    max_frames=max(1, len(selected)),
+                    min_heuristic_to_save=min_heuristic,
+                    neg_sample_rate=neg_sample_rate,
+                )
+
+            stage2_scored = 0
+            if scorer is not None and not stop_requested:
+                try:
+                    stage2_scored = score_unscored_candidates(
+                        store,
+                        scorer.model_path,
+                        limit=200,
+                        scorer=scorer,
+                    )
+                except Exception as exc:
+                    console.print(f"[yellow]Stage-2 scoring skipped: {exc}[/yellow]")
+
+            verify_summary: dict[str, object] = {
+                "attempted": 0,
+                "exemplars_used": exemplars_used,
+                "verdicts": {},
+                "hits": 0,
+                "errors": 0,
+                "error_samples": [],
+            }
+            if verify and max_verify > 0 and not poll_stats.circuit_breaker_tripped and not stop_requested:
+                v_results = run_verification_batch(
+                    settings,
+                    store,
+                    provider=verify_provider,
+                    limit=max_verify,
+                    min_heuristic=verify_min_heuristic,
+                    exemplar_dir=resolved_exemplar_dir,
+                )
+                verdict_counts: Counter[str] = Counter()
+                err_samples: list[str] = []
+                err_count = 0
+                for item in v_results:
+                    if "error" in item:
+                        err_count += 1
+                        if len(err_samples) < 3:
+                            err_samples.append(str(item["error"])[:240])
+                    elif "verdict" in item:
+                        verdict_counts[str(item["verdict"])] += 1
+                verify_summary = {
+                    "provider": verify_provider,
+                    "model": (
+                        settings.gemini_screen_model
+                        if verify_provider == "gemini"
+                        else settings.anthropic_screen_model
+                    ),
+                    "attempted": len(v_results),
+                    "exemplars_used": exemplars_used,
+                    "verdicts": dict(verdict_counts),
+                    "hits": verdict_counts["confirmed_cybercab"]
+                    + verdict_counts["possible_needs_review"],
+                    "errors": err_count,
+                    "error_samples": err_samples,
+                }
+
+            retention_summary: dict[str, int] = {}
+            if cycle_idx == 1 or cycle_idx % retention_every_cycles == 0:
+                retention_summary = sweep_raw_retention(
+                    settings,
+                    store,
+                    retention_hours=raw_retention_hours,
+                    downsample_rate=raw_downsample_rate,
+                )
+
+            review_uploaded = False
+            if review_every_cycles > 0 and (cycle_idx == 1 or cycle_idx % review_every_cycles == 0):
+                try:
+                    generate_review_html(
+                        store,
+                        settings.review_path,
+                        cameras=cameras,
+                        limit=review_limit,
+                        gcs_bucket=settings.gcs_bucket,
+                    )
+                    upload_file_if_configured(
+                        settings.gcs_bucket,
+                        "reports/review.html",
+                        settings.review_path,
+                        content_type="text/html",
+                    )
+                    review_uploaded = bool(settings.gcs_bucket)
+                except Exception as exc:
+                    console.print(f"[yellow]Review refresh skipped: {exc}[/yellow]")
+
+            elapsed_sec = round(time.monotonic() - cycle_start, 2)
+            manifest = {
+                "mode": "daemon",
+                "cycle": cycle_idx,
+                "cycle_ts": cycle_ts,
+                "timestamp_utc": dt.isoformat(),
+                "elapsed_sec": elapsed_sec,
+                "geofence": geofence,
+                "selected_cameras": len(selected),
+                "yolo_imgsz": yolo_imgsz,
+                "upload_raw": upload_raw,
+                "poll": poll_stats.__dict__,
+                "detect": detect_summary,
+                "stage2_scored": stage2_scored,
+                "verify": verify_summary,
+                "retention": retention_summary,
+                "review_uploaded": review_uploaded,
+            }
+            manifests_dir = settings.data_dir / "manifests"
+            manifests_dir.mkdir(parents=True, exist_ok=True)
+            manifest_path = manifests_dir / f"cycle_{cycle_ts}.json"
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+            store.checkpoint()
+            manifest_obj = (
+                f"manifests/{dt.year:04d}/{dt.month:02d}/{dt.day:02d}/cycle_{cycle_ts}.json"
+            )
+            upload_file_if_configured(
+                settings.gcs_bucket, manifest_obj, manifest_path, content_type="application/json"
+            )
+            upload_file_if_configured(
+                settings.gcs_bucket,
+                "state/state.db",
+                settings.db_path,
+                content_type="application/x-sqlite3",
+            )
+            upload_file_if_configured(
+                settings.gcs_bucket,
+                "state/catalog.json",
+                settings.catalog_path,
+                content_type="application/json",
+            )
+            console.print(json.dumps(manifest), soft_wrap=True)
+
+            if max_cycles > 0 and cycle_idx >= max_cycles:
+                break
+
+            pause_sec = (
+                settings.circuit_breaker_429_pause_sec
+                if poll_stats.circuit_breaker_tripped
+                else max(0.0, interval_sec - (time.monotonic() - cycle_start))
+            )
+            deadline = time.monotonic() + pause_sec
+            while not stop_requested and time.monotonic() < deadline:
+                time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+
+        # Graceful shutdown flush on SIGTERM/SIGINT preemption
+        if stop_requested:
+            store.checkpoint()
+            upload_file_if_configured(
+                settings.gcs_bucket,
+                "state/state.db",
+                settings.db_path,
+                content_type="application/x-sqlite3",
+            )
+            console.print(json.dumps({"event": "daemon_shutdown_flushed", "cycle": cycle_idx}))
 
 
 if __name__ == "__main__":
