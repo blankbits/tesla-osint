@@ -1,17 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
-import type { SummaryPayload, TimeZoneKey } from '../types/osint';
-import { formatClock, formatNumber, formatRelative, TIMEZONE_OPTIONS } from '../utils/format';
+import type { SummaryPayload } from '../types/osint';
+import { formatNumber } from '../utils/format';
 
 export type AppTab = 'pipeline' | 'map';
 
 interface TopBarProps {
   activeTab: AppTab;
   onTabChange: (tab: AppTab) => void;
-  timezone: TimeZoneKey;
-  onTimezoneChange: (tz: TimeZoneKey) => void;
   summary: SummaryPayload | null;
-  refreshing: boolean;
-  onRefresh: () => void;
   onOpenHelp: () => void;
 }
 
@@ -23,43 +18,11 @@ function formatCompact(n: number): string {
 export function TopBar({
   activeTab,
   onTabChange,
-  timezone,
-  onTimezoneChange,
   summary,
-  refreshing,
-  onRefresh,
   onOpenHelp,
 }: TopBarProps) {
-  const [now, setNow] = useState(() => new Date());
-  const [tzOpen, setTzOpen] = useState(false);
-  const tzRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const id = window.setInterval(() => setNow(new Date()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
-
-  useEffect(() => {
-    if (!tzOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (tzRef.current && !tzRef.current.contains(e.target as Node)) setTzOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setTzOpen(false);
-    };
-    window.addEventListener('mousedown', onDown);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('mousedown', onDown);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [tzOpen]);
-
   const confirmedCount = summary ? summary.confirmedStats.confirmedCount : null;
   const hitCamCount = summary ? summary.confirmedStats.distinctCamerasWithHits : null;
-  const syncAge = summary?.sync.lastSyncAt
-    ? `Last synced ${formatRelative(summary.sync.lastSyncAt, now.getTime())}`
-    : 'Refresh data';
 
   return (
     <header className="top-bar">
@@ -115,49 +78,6 @@ export function TopBar({
       </nav>
 
       <div className="toolbar-right">
-        <div className="tz-wrap" ref={tzRef}>
-          <button
-            type="button"
-            className={`top-clock top-clock-btn${tzOpen ? ' open' : ''}`}
-            onClick={() => setTzOpen((v) => !v)}
-            title={`Current time (${formatClock(now, timezone)} ${timezone}) — click to switch timezone`}
-            aria-label="Select display timezone"
-          >
-            <span className="top-clock-tz">{timezone}</span>
-            <span className="top-clock-caret">▾</span>
-          </button>
-          {tzOpen && (
-            <div className="tz-menu" role="menu">
-              {TIMEZONE_OPTIONS.map((opt) => (
-                <button
-                  key={opt.key}
-                  type="button"
-                  role="menuitem"
-                  className={`tz-option${opt.key === timezone ? ' active' : ''}`}
-                  onClick={() => {
-                    onTimezoneChange(opt.key);
-                    setTzOpen(false);
-                  }}
-                >
-                  <span>{opt.label}</span>
-                  <span className="tz-option-abbr">{opt.key}</span>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-
-        <button
-          type="button"
-          className="btn btn-icon"
-          onClick={onRefresh}
-          disabled={refreshing}
-          title={syncAge}
-          aria-label="Refresh data"
-        >
-          ↻
-        </button>
-
         <button
           type="button"
           className="btn btn-help"

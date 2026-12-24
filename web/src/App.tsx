@@ -8,13 +8,12 @@ import type { MediaSourceMode } from './components/CandidateImage';
 import { HelpModal } from './components/HelpModal';
 import { formatTimestamp } from './utils/format';
 
+const AUSTIN_TIMEZONE: TimeZoneKey = 'CT';
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('pipeline');
-  const [timezone, setTimezone] = useState<TimeZoneKey>('CT');
   const [summary, setSummary] = useState<SummaryPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
-  const [refreshTick, setRefreshTick] = useState(0);
   const [selectedCandidateId, setSelectedCandidateId] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -37,22 +36,6 @@ export default function App() {
     }, 60_000);
     return () => window.clearInterval(id);
   }, [loadSummary]);
-
-  const handleRefresh = useCallback(async () => {
-    try {
-      setRefreshing(true);
-      const res = await fetch('/api/refresh', { method: 'POST' });
-      if (!res.ok) throw new Error(`Refresh failed (${res.status})`);
-      const data = (await res.json()) as { summary?: SummaryPayload };
-      if (data.summary) setSummary(data.summary);
-      setRefreshTick((t) => t + 1);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Refresh failed');
-    } finally {
-      setRefreshing(false);
-    }
-  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -84,16 +67,14 @@ export default function App() {
     []
   );
 
+  const timezone = AUSTIN_TIMEZONE;
+
   return (
     <div className="app-shell">
       <TopBar
         activeTab={activeTab}
         onTabChange={setActiveTab}
-        timezone={timezone}
-        onTimezoneChange={setTimezone}
         summary={summary}
-        refreshing={refreshing}
-        onRefresh={handleRefresh}
         onOpenHelp={() => setHelpOpen(true)}
       />
 
@@ -108,7 +89,7 @@ export default function App() {
           <RawDataTab
             summary={summary}
             timezone={timezone}
-            refreshTick={refreshTick}
+            refreshTick={0}
             selectedCandidateId={selectedCandidateId}
             onSelectCandidateId={setSelectedCandidateId}
             onOpenCandidateLightbox={handleOpenCandidateLightbox}
@@ -117,7 +98,7 @@ export default function App() {
           <MapTab
             summary={summary}
             timezone={timezone}
-            refreshTick={refreshTick}
+            refreshTick={0}
             onOpenCandidateLightbox={handleOpenCandidateLightbox}
             onInspectInRaw={handleInspectInPipeline}
           />
