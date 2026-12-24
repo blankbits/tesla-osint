@@ -198,10 +198,10 @@ export function blurCropJpeg(jpegBuffer, { quality = 88 } = {}) {
     data,
     width,
     height,
-    width * 0.2,
-    height * 0.5,
-    width * 0.8,
-    height * 0.88,
+    width * 0.12,
+    height * 0.54,
+    width * 0.88,
+    height * 0.92,
     radius,
     3
   );
@@ -259,16 +259,16 @@ export function blurContextJpeg(
 
     copyRegion(origData, data, width, height, spotX1, spotY1, spotX2, spotY2);
 
-    // 3. Blur Cybercab bumper / license-plate zone inside spotlight
+    // 3. Blur Cybercab bumper / license-plate zone across full width for angled views
     const plateRadius = Math.max(4, Math.round(Math.min(bw, bh) / 14));
     boxBlurRegion(
       data,
       width,
       height,
-      bx + 0.15 * bw,
-      by + 0.48 * bh,
-      bx + 0.85 * bw,
-      by + 0.94 * bh,
+      bx + 0.02 * bw,
+      by + 0.54 * bh,
+      bx + 0.98 * bw,
+      by + 0.96 * bh,
       plateRadius,
       3
     );
