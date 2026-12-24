@@ -67,7 +67,7 @@ export function TopBar({
         <div className="brand-mark">
           <span>TESLA OSINT</span>
           <span className="brand-sep">/</span>
-          <span className="brand-sub">AUSTIN DOT</span>
+          <span className="brand-sub">AUSTIN</span>
         </div>
       </div>
 
