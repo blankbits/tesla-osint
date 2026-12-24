@@ -520,25 +520,6 @@ export function PipelineSankey({
                 : 'Click any outcome or queue node to filter · click ? on a stage to learn more'}
           </span>
         </div>
-
-        <div className="sankey-meta">
-          {flow && flow.humanAudit.humanTruePositives + flow.humanAudit.humanHardNegatives > 0 && (
-            <span className="human-audit-pill mono">
-              Human labels: {flow.humanAudit.humanTruePositives} pos · {flow.humanAudit.humanHardNegatives} neg
-              {flow.humanAudit.humanWaymo > 0 ? ` · ${flow.humanAudit.humanWaymo} waymo` : ''}
-            </span>
-          )}
-          <span className="sankey-scale-note mono">balanced scale · exact counts</span>
-          {activeFilter !== 'all' && (
-            <button
-              type="button"
-              className="btn btn-xs"
-              onClick={() => onSelectFilter('all')}
-            >
-              Show all
-            </button>
-          )}
-        </div>
       </div>
 
       <div className="sankey-scroll">

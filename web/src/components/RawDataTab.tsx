@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
-  AssetsPayload,
   CandidateRecord,
   PagedResponse,
   SummaryPayload,
@@ -9,7 +8,6 @@ import type {
 import {
   abbreviateModel,
   compactModelLabel,
-  formatBytes,
   formatNumber,
   formatPct,
   formatScore,
@@ -43,8 +41,6 @@ export function RawDataTab({
   onSelectCandidateId,
   onOpenCandidateLightbox,
 }: RawDataTabProps) {
-  const [subView, setSubView] = useState<'candidates' | 'assets'>('candidates');
-
   // Candidates state
   const [verdict, setVerdict] = useState<string>('confirmed_cybercab');
   const [humanLabel, setHumanLabel] = useState<string>('all');
@@ -62,10 +58,6 @@ export function RawDataTab({
   const [showJson, setShowJson] = useState(false);
   const [copied, setCopied] = useState(false);
   const autoSelectFirstRef = useRef(false);
-
-  // Assets state
-  const [assets, setAssets] = useState<AssetsPayload | null>(null);
-  const [assetsLoading, setAssetsLoading] = useState(false);
 
   useEffect(() => {
     const trimmed = searchInput.trim();
@@ -109,10 +101,8 @@ export function RawDataTab({
   }, [candOffset, verdict, humanLabel, minHeuristic, sort, search, refreshTick, onSelectCandidateId]);
 
   useEffect(() => {
-    if (subView === 'candidates') {
-      void fetchCandidates();
-    }
-  }, [subView, fetchCandidates]);
+    void fetchCandidates();
+  }, [fetchCandidates]);
 
   // Fetch specific selected candidate if jumped from Map tab and not on current page
   useEffect(() => {
@@ -142,23 +132,6 @@ export function RawDataTab({
     }
   }, [selectedCandidateId, activeDetail, candData, onSelectCandidateId]);
 
-  useEffect(() => {
-    if (subView !== 'assets') return;
-    let cancelled = false;
-    setAssetsLoading(true);
-    fetch('/api/assets')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d: AssetsPayload | null) => {
-        if (!cancelled && d) setAssets(d);
-      })
-      .finally(() => {
-        if (!cancelled) setAssetsLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [subView, refreshTick]);
-
   const candItems = candData?.items ?? [];
   const candTotal = candData?.total ?? 0;
   const activeIdx = activeDetail
@@ -171,7 +144,7 @@ export function RawDataTab({
   const vlmCompact = compactModelLabel(vlmFull);
 
   const handleSankeyFilter = (next: SankeyFilterValue) => {
-    if (verdict === next && subView === 'candidates' && candOffset === 0) {
+    if (verdict === next && candOffset === 0) {
       const first = candData?.items[0] ?? null;
       setActiveDetail(first);
       onSelectCandidateId(first ? first.candidateId : null);
@@ -179,7 +152,6 @@ export function RawDataTab({
       return;
     }
     autoSelectFirstRef.current = true;
-    setSubView('candidates');
     setVerdict(next);
     setCandOffset(0);
   };
@@ -196,44 +168,21 @@ export function RawDataTab({
   };
 
   return (
-    <section className="tab-view" aria-label="Pipeline flow and raw images">
+    <section className="tab-view" aria-label="Pipeline flow and sightings">
       {/* Interactive Sankey Pipeline Visualization */}
       <PipelineSankey
         flow={summary?.pipelineFlow}
         models={summary?.models}
         detShort={detShort}
         vlmShort={vlmShort}
-        activeFilter={subView === 'candidates' ? verdict : 'all'}
+        activeFilter={verdict}
         onSelectFilter={handleSankeyFilter}
       />
 
-      {/* Sub-View Switcher + Active Filter Bar */}
+      {/* Active Filter Bar */}
       <div className="panel toolbar-panel">
         <div className="filter-group">
-          <div className="seg-group" role="tablist" aria-label="Pipeline explorer view">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={subView === 'candidates'}
-              className={`btn btn-xs${subView === 'candidates' ? ' btn-toggle-on' : ''}`}
-              onClick={() => setSubView('candidates')}
-            >
-              Recent Images &amp; Cascade
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={subView === 'assets'}
-              className={`btn btn-xs${subView === 'assets' ? ' btn-toggle-on' : ''}`}
-              onClick={() => setSubView('assets')}
-            >
-              Models &amp; Manifests
-            </button>
-          </div>
-
-          {subView === 'candidates' && (
-            <>
-              <select
+          <select
                 className="control-select"
                 value={verdict}
                 onChange={(e) => {
@@ -311,26 +260,15 @@ export function RawDataTab({
                 placeholder="Search ID, street, rationale…"
                 aria-label="Search candidates"
               />
-            </>
-          )}
         </div>
 
         <div className="filter-group">
-          {subView === 'candidates' && (
-            <span className="result-count">{formatNumber(candTotal)} candidates</span>
-          )}
-          {subView === 'assets' && assets && (
-            <span className="result-count">
-              {assets.models.length} models · {assets.humanLabelCount} labels
-            </span>
-          )}
+          <span className="result-count">{formatNumber(candTotal)} candidates</span>
         </div>
       </div>
 
-      {/* Sub-view 1: Candidates & Cascade Split Inspector */}
-      {subView === 'candidates' && (
-        <>
-          {candError && (
+      {/* Candidates & Cascade Split Inspector */}
+      {candError && (
             <div className="error-banner" role="alert">
               {candError}
             </div>
@@ -660,71 +598,6 @@ export function RawDataTab({
               )}
             </div>
           </div>
-        </>
-      )}
-
-      {/* Sub-view 2: Models & Recent Manifests */}
-      {subView === 'assets' && (
-        <div className="assets-layout">
-          {assetsLoading && !assets ? (
-            <div className="panel empty-state">Loading pipeline artifacts…</div>
-          ) : assets ? (
-            <>
-              <div className="panel assets-section">
-                <div className="assets-head">
-                  <span className="stat-label">
-                    TRAINING ASSETS ({assets.seedCount ?? 0} private night seeds ·{' '}
-                    {assets.humanLabelCount} human labels)
-                  </span>
-                </div>
-                <p className="assets-privacy-note">
-                  Raw training seed imagery and full intersection frames are stored privately in GCS
-                  and disabled from public serving to comply with City of Austin Open Data privacy
-                  terms. Only plate-blurred confirmed Cybercab sightings are exposed publicly.
-                </p>
-              </div>
-
-              <div className="assets-two-col">
-                <div className="panel assets-section">
-                  <div className="assets-head">
-                    <span className="stat-label">TRAINED MODELS ({assets.models.length})</span>
-                  </div>
-                  <div className="artifact-list">
-                    {assets.models.map((m) => (
-                      <div key={m.fileName} className="artifact-row mono">
-                        <span className="text-primary">{m.fileName}</span>
-                        <span className="text-secondary">{formatBytes(m.sizeBytes)}</span>
-                        <span className="text-muted">
-                          {formatTimestamp(m.updated, timezone)}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="panel assets-section">
-                  <div className="assets-head">
-                    <span className="stat-label">RECENT CYCLE MANIFESTS</span>
-                  </div>
-                  <div className="artifact-list">
-                    {assets.recentManifests.slice(0, 8).map((m) => (
-                      <div key={m.fileName} className="artifact-row mono">
-                        <span className="text-primary">{m.fileName}</span>
-                        <span className="text-secondary">{formatBytes(m.size)}</span>
-                        <span className="text-muted">
-                          {formatTimestamp(m.updated, timezone)}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </>
-          ) : (
-            <div className="panel empty-state">Unable to load artifacts.</div>
-          )}
-        </div>
-      )}
     </section>
   );
 }
