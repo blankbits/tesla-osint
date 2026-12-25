@@ -10,13 +10,35 @@ import { formatTimestamp } from './utils/format';
 
 const AUSTIN_TIMEZONE: TimeZoneKey = 'CT';
 
+function readTabFromUrl(): AppTab {
+  if (typeof window === 'undefined') return 'pipeline';
+  const param = new URLSearchParams(window.location.search).get('tab')?.toLowerCase();
+  return param === 'map' ? 'map' : 'pipeline';
+}
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState<AppTab>('pipeline');
+  const [activeTab, setActiveTab] = useState<AppTab>(readTabFromUrl);
   const [summary, setSummary] = useState<SummaryPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedCandidateId, setSelectedCandidateId] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
+
+  const selectTab = useCallback((next: AppTab) => {
+    setActiveTab(next);
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('tab') !== next) {
+      url.searchParams.set('tab', next);
+      window.history.pushState({ tab: next }, '', url.toString());
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => setActiveTab(readTabFromUrl());
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const loadSummary = useCallback(async () => {
     try {
@@ -47,18 +69,21 @@ export default function App() {
         return;
       }
       if (lightbox || helpOpen) return;
-      if (e.key === '1') setActiveTab('pipeline');
-      if (e.key === '2') setActiveTab('map');
+      if (e.key === '1') selectTab('pipeline');
+      if (e.key === '2') selectTab('map');
       if (e.key === '?') setHelpOpen(true);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [lightbox, helpOpen]);
+  }, [lightbox, helpOpen, selectTab]);
 
-  const handleInspectInPipeline = useCallback((candidateId: string) => {
-    setSelectedCandidateId(candidateId);
-    setActiveTab('pipeline');
-  }, []);
+  const handleInspectInPipeline = useCallback(
+    (candidateId: string) => {
+      setSelectedCandidateId(candidateId);
+      selectTab('pipeline');
+    },
+    [selectTab]
+  );
 
   const handleOpenCandidateLightbox = useCallback(
     (items: CandidateRecord[], index: number, initialMode?: MediaSourceMode) => {
@@ -73,7 +98,7 @@ export default function App() {
     <div className="app-shell">
       <TopBar
         activeTab={activeTab}
-        onTabChange={setActiveTab}
+        onTabChange={selectTab}
         summary={summary}
         onOpenHelp={() => setHelpOpen(true)}
       />

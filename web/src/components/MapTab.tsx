@@ -354,11 +354,11 @@ export function MapTab({
       data.polledCameras.forEach((cam: PolledCamera) => {
         if (cam.hitCount > 0) return;
         L.circleMarker([cam.lat, cam.lon], {
-          radius: 3.2,
-          color: '#334155',
-          weight: 1,
-          fillColor: '#475569',
-          fillOpacity: 0.45,
+          radius: 4,
+          color: '#581c87',
+          weight: 1.2,
+          fillColor: '#c084fc',
+          fillOpacity: 0.85,
         })
           .bindTooltip(
             `<div class="map-tip"><strong>CAM ${cam.cameraId}</strong><br/>${cam.locationName}<br/><span>${cam.frameCount} frames polled · 0 hits</span></div>`,
@@ -604,6 +604,7 @@ export function MapTab({
             className={`btn btn-xs${showPolled ? ' btn-toggle-on' : ''}`}
             onClick={() => setShowPolled((v) => !v)}
           >
+            <span className="legend-dot" style={{ background: '#c084fc' }} aria-hidden="true" />
             Polled Cams{data ? ` (${data.polledCameras.length})` : ''}
           </button>
 
@@ -646,6 +647,11 @@ export function MapTab({
                   <span>high</span>
                 </span>
               </>
+            )}
+            {showPolled && (
+              <span className="legend-item">
+                <span className="legend-dot" style={{ background: '#c084fc' }} /> Polled (0 hits)
+              </span>
             )}
           </div>
         </div>
