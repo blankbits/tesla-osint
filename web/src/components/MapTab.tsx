@@ -84,7 +84,6 @@ export function MapTab({
   onOpenCandidateLightbox,
 }: MapTabProps) {
   const [vizMode, setVizMode] = useState<MapVizMode>('combo');
-  const [scope, setScope] = useState<'confirmed' | 'review' | 'human'>('confirmed');
   const [hours, setHours] = useState<string>('0');
   const [showPolled, setShowPolled] = useState<boolean>(false);
   const [selectedCamId, setSelectedCamId] = useState<string | null>(null);
@@ -135,8 +134,8 @@ export function MapTab({
       setLoading(true);
       setError(null);
       const params = new URLSearchParams({
-        includeReview: String(scope === 'review'),
-        humanOnly: String(scope === 'human'),
+        includeReview: 'false',
+        humanOnly: 'false',
         hours,
       });
       const res = await fetch(`/api/map?${params.toString()}`);
@@ -148,13 +147,13 @@ export function MapTab({
     } finally {
       setLoading(false);
     }
-  }, [scope, hours, refreshTick]);
+  }, [hours, refreshTick]);
 
   useEffect(() => {
     void fetchMap();
   }, [fetchMap]);
 
-  // Clear selected camera if scope/hours change drops it from the dataset
+  // Clear selected camera if window change drops it from the dataset
   useEffect(() => {
     if (selectedCamId && data && !data.cameras.some((c) => c.cameraId === selectedCamId)) {
       setSelectedCamId(null);
@@ -163,7 +162,7 @@ export function MapTab({
 
   useEffect(() => {
     setPageOffset(0);
-  }, [selectedCamId, scope, hours, sort, search]);
+  }, [selectedCamId, hours, sort, search]);
 
   // Draw HTML5 2D Canvas heatmap & point cloud aligned to Leaflet container coords
   const drawOverlay = useCallback(() => {
@@ -437,6 +436,11 @@ export function MapTab({
     [data, selectedCamId]
   );
 
+  const zeroHitCount = useMemo(
+    () => (data?.polledCameras ?? []).filter((c) => c.hitCount === 0).length,
+    [data]
+  );
+
   const filteredPoints: MapPoint[] = useMemo(() => {
     const base = data?.points ?? [];
     const q = search.toLowerCase();
@@ -551,39 +555,6 @@ export function MapTab({
             </button>
           </div>
 
-          <div className="seg-group" role="group" aria-label="Map sighting filter">
-            <button
-              type="button"
-              className={`btn btn-xs${scope === 'confirmed' ? ' btn-toggle-on' : ''}`}
-              onClick={() => {
-                setScope('confirmed');
-                setSelectedCamId(null);
-              }}
-            >
-              Confirmed
-            </button>
-            <button
-              type="button"
-              className={`btn btn-xs${scope === 'review' ? ' btn-toggle-on' : ''}`}
-              onClick={() => {
-                setScope('review');
-                setSelectedCamId(null);
-              }}
-            >
-              + Review
-            </button>
-            <button
-              type="button"
-              className={`btn btn-xs${scope === 'human' ? ' btn-toggle-on' : ''}`}
-              onClick={() => {
-                setScope('human');
-                setSelectedCamId(null);
-              }}
-            >
-              Human
-            </button>
-          </div>
-
           <select
             className="control-select"
             value={hours}
@@ -604,8 +575,8 @@ export function MapTab({
             className={`btn btn-xs${showPolled ? ' btn-toggle-on' : ''}`}
             onClick={() => setShowPolled((v) => !v)}
           >
-            <span className="legend-dot" style={{ background: '#c084fc' }} aria-hidden="true" />
-            Polled Cams{data ? ` (${data.polledCameras.length})` : ''}
+            <span className="legend-dot legend-dot-zero" aria-hidden="true" />
+            All Cams{data ? ` (${data.polledCameras.length})` : ''}
           </button>
 
           <button type="button" className="btn btn-xs" onClick={resetView}>
@@ -649,9 +620,13 @@ export function MapTab({
               </>
             )}
             {showPolled && (
-              <span className="legend-item">
-                <span className="legend-dot" style={{ background: '#c084fc' }} /> Polled (0 hits)
-              </span>
+              <div className="legend-zero-row">
+                <span className="legend-dot legend-dot-zero" aria-hidden="true" />
+                <span className="legend-zero-label">0 hits</span>
+                {zeroHitCount > 0 && (
+                  <span className="legend-zero-count">{formatNumber(zeroHitCount)}</span>
+                )}
+              </div>
             )}
           </div>
         </div>
