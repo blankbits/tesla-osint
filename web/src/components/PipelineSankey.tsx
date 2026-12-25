@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { PipelineFlowSummary, SummaryPayload } from '../types/osint';
 import { formatNumber, formatPct } from '../utils/format';
+import { buildPipelineStages, type PipelineStageNumber } from './pipelineHelpContent';
 
 export type SankeyFilterValue =
   | 'all'
@@ -12,7 +13,7 @@ export type SankeyFilterValue =
   | 'queued'
   | 'below_gate';
 
-type StageNumber = 1 | 2 | 3 | 4;
+type StageNumber = PipelineStageNumber;
 
 interface PipelineSankeyProps {
   flow: PipelineFlowSummary | undefined;
@@ -420,244 +421,49 @@ export function PipelineSankey({
   const hoveredLink = geom?.links.find((l) => l.id === hovered) ?? null;
   const hoveredNode = geom?.nodes.find((n) => n.id === hovered) ?? null;
 
-  const detFull = models?.detector || 'yolo11n.pt';
-  const heurFull = models?.heuristic || 'hsv-lab-gold-v1';
-  const embFull = models?.embeddingModel || 'stage2_dinov2_v3.joblib';
-  const vlmFull = models?.vlmModel || 'gemini-3.5-flash-lite';
-  const exemplars = models?.exemplarsUsed ?? 10;
-  const monitoredCams = frames?.monitoredCameras ?? 825;
-  const stage2Min = flow?.stage2MinScore ?? 0.35;
+  const sharedStages = buildPipelineStages({
+    models,
+    frames,
+    stage2MinScore: flow?.stage2MinScore,
+  });
 
-  const stageDetails: Record<
-    StageNumber,
-    {
-      title: string;
-      models: { label: string; id: string }[];
-      stats: { label: string; value: string }[];
-      bullets: { key: string; content: ReactNode }[];
-    }
-  > = {
-    1: {
-      title: 'Vehicle Detection',
-      models: [{ label: detShort, id: `${detFull} · OpenVINO CPU` }],
-      stats: flow
-        ? [
-            { label: 'Frames Polled', value: formatNumber(flow.framesPolled) },
-            { label: 'Vehicles Detected', value: formatNumber(flow.vehiclesDetected) },
-            {
-              label: 'Avg per Frame',
-              value: (flow.vehiclesDetected / Math.max(1, flow.framesPolled)).toFixed(1),
-            },
-          ]
-        : [],
-      bullets: [
-        {
-          key: 'polling',
-          content: (
-            <>
-              <strong>Polite camera polling:</strong> Monitors up to{' '}
-              <code>{formatNumber(monitoredCams)}</code> <code>austin_metro</code> City of Austin
-              — Transportation &amp; Public Works CCTV cameras (<code>b4k4-adkb</code>) via a
-              pipelined <code>ready_at</code> queue (<code>≤ 750 req / 5 min</code>,{' '}
-              <code>2.5 req/s</code>, <code>240s</code> per-camera floor, <code>ETag</code>/
-              <code>Expires</code> caching, <code>429</code>/<code>5xx</code> circuit breakers,{' '}
-              <code>60-min</code> placeholder and jittered stale-feed backoff after <code>6</code>{' '}
-              unchanged frames, and SHA-256 frozen-frame dedup).
-            </>
-          ),
-        },
-        {
-          key: 'detection',
-          content: (
-            <>
-              <strong>Passenger car detection:</strong> Runs {detShort} (<code>{detFull}</code> via
-              OpenVINO on CPU) at <code>{models?.detectorImgSz ?? 960}px</code> with confidence{' '}
-              <code>≥ {models?.detectorConf ?? 0.25}</code> on COCO <code>car</code> detections
-              only (trucks excluded).
-            </>
-          ),
-        },
-        {
-          key: 'crops',
-          content: (
-            <>
-              <strong>Crops &amp; lazy context:</strong> Discards boxes <code>&lt; 32px</code>{' '}
-              wide/tall, saves a <code>25%</code>-padded vehicle crop, and lazily renders a{' '}
-              <code>1280px</code> Set-of-Mark (SoM) intersection frame only for VLM-eligible crops
-              (<code>heuristic ≥ 0.32</code> and <code>≥ 56px</code>).
-            </>
-          ),
-        },
-      ],
-    },
-    2: {
-      title: 'Color & Lightbar Pre-Filter',
-      models: [{ label: 'HSV/Lab Color', id: heurFull }],
-      stats: flow
-        ? [
-            { label: 'Crops Saved', value: formatNumber(flow.candidatesSaved) },
-            { label: 'Filtered Out', value: formatNumber(flow.stage1FilteredOut) },
-            {
-              label: 'Pass Rate',
-              value: formatPct(flow.candidatesSaved / Math.max(1, flow.vehiclesDetected), 1),
-            },
-          ]
-        : [],
-      bullets: [
-        {
-          key: 'color',
-          content: (
-            <>
-              <strong>Metallic gold scoring:</strong> Applies vectorized sRGB → HSV and approximate
-              CIE <code>L*a*b*</code> scoring inside the inner vehicle body (<code>22–85%</code>{' '}
-              height, <code>15–85%</code> width) to match Cybercab metallic champagne-gold paint.
-            </>
-          ),
-        },
-        {
-          key: 'weighting',
-          content: (
-            <>
-              <strong>Day vs. night weighting:</strong> Daytime weights gold tone (<code>76%</code>
-              ), compact coupe aspect ratio (<code>14%</code>), and lightbar contrast (
-              <code>10%</code>) while penalizing oversaturated yellow buses/construction vehicles;
-              nighttime lowers the dark-gold floor (<code>40%</code>) and boosts aspect (
-              <code>20%</code>), horizontal lightbar (<code>28%</code>), and red tail-glow (
-              <code>12%</code>) cues.
-            </>
-          ),
-        },
-        {
-          key: 'gates',
-          content: (
-            <>
-              <strong>Save &amp; queue gates:</strong> Saves crops scoring <code>≥ 0.18</code>{' '}
-              (plus a deterministic <code>2%</code> random negative sample for calibration). Only
-              crops meeting both <code>heuristic ≥ 0.32</code> and <code>≥ 56px</code> enter Stage
-              3; smaller or lower-scoring crops remain in Below Gate.
-            </>
-          ),
-        },
-      ],
-    },
-    3: {
-      title: 'DINOv2 + VLM Screening',
-      models: [
-        { label: 'DINOv2 Stage-2', id: embFull },
-        { label: vlmShort, id: vlmFull },
-        { label: 'Gemini 3.8', id: 'gemini-3.8-flash' },
-      ],
-      stats: flow
-        ? [
-            { label: 'VLM Screened', value: formatNumber(flow.vlmScreened) },
-            { label: 'Queued', value: formatNumber(flow.queuedForVlm) },
-            { label: 'DINOv2 Filtered', value: formatNumber(flow.stage2Filtered ?? 0) },
-            { label: 'Below Gate', value: formatNumber(flow.belowVlmGate) },
-          ]
-        : [],
-      bullets: [
-        {
-          key: 'dinov2',
-          content: (
-            <>
-              <strong>Active DINOv2 CPU gate:</strong> Scores eligible crops (
-              <code>heuristic ≥ 0.32</code>, <code>≥ 56px</code>) with frozen{' '}
-              <code>facebook/dinov2-small</code> embeddings + a class-balanced logistic regression
-              head (<code>{embFull}</code>, <code>C=10</code>, <code>PR-AUC 0.94</code>), filtering
-              lookalikes below <code>{stage2Min.toFixed(2)}</code> on CPU before calling Gemini (
-              <code>95%</code> camera-disjoint recall, <code>66%</code> hard-negative filter rate).
-            </>
-          ),
-        },
-        {
-          key: 'screener',
-          content: (
-            <>
-              <strong>Primary dual-image screen:</strong> Evaluates up to <code>50</code>{' '}
-              top-ranked cleared crops/cycle (<code>150</code> startup burst) using {vlmShort} (
-              <code>{vlmFull}</code>) at <code>temp = 0.0</code> with Vertex AI context caching,
-              passing both the padded crop and <code>1280px</code> SoM intersection frame alongside{' '}
-              <code>{exemplars}</code> plate-blurred Austin CCTV few-shot exemplars and outputting
-              structured cues plus <code>plate_boxes</code>.
-            </>
-          ),
-        },
-        {
-          key: 'escalation',
-          content: (
-            <>
-              <strong>Confirmation gate &amp; adversarial second pass:</strong> Every{' '}
-              <code>confirmed_cybercab</code> must be <code>≥ 56px</code>, neither{' '}
-              <code>blurry</code> nor <code>occluded</code>, and meet <code>≥ 95%</code> daytime /{' '}
-              <code>≥ 98%</code> nighttime (or glare) confidence, then pass hostile{' '}
-              <code>gemini-3.8-flash</code> adversarial review (retaining{' '}
-              <code>min(screener, escalate)</code> confidence). Hits failing any check or escalation
-              call are automatically demoted to Human Review.
-            </>
-          ),
-        },
-      ],
-    },
-    4: {
-      title: 'Verdicts, Human Audit & Privacy',
-      models: [{ label: 'Human Labels', id: 'labels/*.json' }],
-      stats: flow
-        ? [
-            { label: 'True Positives', value: formatNumber(flow.confirmedCybercab) },
-            { label: 'Human Review', value: formatNumber(flow.needsHumanReview) },
-            { label: 'Unidentifiable', value: formatNumber(flow.unidentifiable) },
-            { label: 'Rejected', value: formatNumber(flow.rejectedNotCybercab) },
-          ]
-        : [],
-      bullets: [
-        {
-          key: 'positives',
-          content: (
-            <>
-              <strong>True Positives:</strong> Sightings that cleared both {vlmShort} and{' '}
-              <code>gemini-3.8-flash</code> adversarial review plus the strict confirmation gate (
-              <code>≥ 56px</code>, clear/unoccluded, <code>≥ 95%</code> day / <code>≥ 98%</code>{' '}
-              night).
-            </>
-          ),
-        },
-        {
-          key: 'review',
-          content: (
-            <>
-              <strong>Human Review:</strong> Combines borderline VLM verdicts with{' '}
-              <code>confirmed_cybercab</code> candidates automatically demoted by the confirmation
-              gate (sub-threshold confidence, blur/occlusion, <code>&lt; 56px</code>, or escalation
-              error).
-            </>
-          ),
-        },
-        {
-          key: 'audit',
-          content: (
-            <>
-              <strong>Unidentifiable, Rejected &amp; Human Labels:</strong> Separates degraded
-              frames (<code>unidentifiable</code>) from confirmed non-Cybercabs (
-              <code>not_cybercab</code>). Ground-truth labels synced from GCS (
-              <code>H: CYBERCAB</code>, <code>H: NEGATIVE</code>—merging legacy{' '}
-              <code>tesla_other</code>/<code>waymo</code>—and <code>H: UNIDENT</code>) audit
-              precision and retrain the Stage-2 DINOv2 classifier.
-            </>
-          ),
-        },
-        {
-          key: 'privacy',
-          content: (
-            <>
-              <strong>Public media redaction:</strong> Public endpoints serve only VLM-confirmed or
-              human-verified Cybercab crops/context frames (other crops, raw frames, and seeds
-              return <code>403</code>), with automatic server-side blurring of VLM-localized{' '}
-              <code>plate_boxes</code> and bystanders.
-            </>
-          ),
-        },
-      ],
-    },
+  const stageStats: Record<StageNumber, { label: string; value: string }[]> = {
+    1: flow
+      ? [
+          { label: 'Frames Polled', value: formatNumber(flow.framesPolled) },
+          { label: 'Vehicles Detected', value: formatNumber(flow.vehiclesDetected) },
+          {
+            label: 'Avg per Frame',
+            value: (flow.vehiclesDetected / Math.max(1, flow.framesPolled)).toFixed(1),
+          },
+        ]
+      : [],
+    2: flow
+      ? [
+          { label: 'Crops Saved', value: formatNumber(flow.candidatesSaved) },
+          { label: 'Filtered Out', value: formatNumber(flow.stage1FilteredOut) },
+          {
+            label: 'Pass Rate',
+            value: formatPct(flow.candidatesSaved / Math.max(1, flow.vehiclesDetected), 1),
+          },
+        ]
+      : [],
+    3: flow
+      ? [
+          { label: 'VLM Screened', value: formatNumber(flow.vlmScreened) },
+          { label: 'Queued', value: formatNumber(flow.queuedForVlm) },
+          { label: 'DINOv2 Filtered', value: formatNumber(flow.stage2Filtered ?? 0) },
+          { label: 'Below Gate', value: formatNumber(flow.belowVlmGate) },
+        ]
+      : [],
+    4: flow
+      ? [
+          { label: 'True Positives', value: formatNumber(flow.confirmedCybercab) },
+          { label: 'Human Review', value: formatNumber(flow.needsHumanReview) },
+          { label: 'Unidentifiable', value: formatNumber(flow.unidentifiable) },
+          { label: 'Rejected', value: formatNumber(flow.rejectedNotCybercab) },
+        ]
+      : [],
   };
 
   return (
@@ -934,7 +740,8 @@ export function PipelineSankey({
       </div>
 
       {openStage !== null && (() => {
-        const detail = stageDetails[openStage];
+        const detail = sharedStages[openStage];
+        const stats = stageStats[openStage];
         return (
           <div
             className="modal-backdrop"
@@ -985,9 +792,9 @@ export function PipelineSankey({
                   ))}
                 </div>
 
-                {detail.stats.length > 0 && (
+                {stats.length > 0 && (
                   <div className="stage-modal-stats">
-                    {detail.stats.map((s) => (
+                    {stats.map((s) => (
                       <div key={s.label} className="stage-stat-pill">
                         <span className="stage-stat-val mono">{s.value}</span>
                         <span className="stage-stat-lbl">{s.label}</span>
