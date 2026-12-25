@@ -100,6 +100,8 @@ export default function App() {
         activeTab={activeTab}
         onTabChange={selectTab}
         onOpenHelp={() => setHelpOpen(true)}
+        lastUpdatedAt={summary?.frames.maxCapturedAt ?? null}
+        timezone={timezone}
       />
 
       <main className="main-workspace">

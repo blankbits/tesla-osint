@@ -227,8 +227,55 @@ select {
 .toolbar-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 12px;
   flex-shrink: 0;
+}
+
+.top-updated {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: default;
+}
+
+.top-updated-label {
+  color: var(--text-muted);
+}
+
+.top-updated.is-delayed {
+  color: #fcd34d;
+}
+
+.top-updated.is-delayed .top-updated-label {
+  color: rgba(252, 211, 77, 0.78);
+}
+
+.top-updated.is-stale {
+  color: #fca5a5;
+}
+
+.top-updated.is-stale .top-updated-label {
+  color: rgba(252, 165, 165, 0.78);
+}
+
+.top-updated-mobile {
+  display: none;
+}
+
+@media (max-width: 860px) {
+  .top-updated-desktop {
+    display: none;
+  }
+
+  .top-updated-mobile {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 5px 12px;
+    background: #090d14;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 10.5px;
+  }
 }
 
 .sync-group {
