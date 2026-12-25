@@ -52,6 +52,7 @@ class Settings(BaseSettings):
     stale_backoff_sec: int = Field(default=3600, ge=300, le=86400)
     stale_backoff_jitter_sec: int = Field(default=600, ge=0, le=3600)
     min_poll_interval_sec: int = Field(default=240, ge=0, le=3600)
+    poll_ready_wait_sec: float = Field(default=20.0, ge=0.0, le=120.0)
     pipelined_daemon: bool = True
 
     # Storage, retention & GCP

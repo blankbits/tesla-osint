@@ -247,7 +247,6 @@ async def poll_once(
         )
 
     assert client is not None
-    semaphore = asyncio.Semaphore(settings.max_concurrency)
     fetched: list[_FetchedImage] = []
     res_counter: Counter[str] = Counter()
     consecutive_5xx = 0
@@ -261,28 +260,50 @@ async def poll_once(
         now = now_fn()
         state = store.get_camera_state(cam.camera_id)
 
-        # Skip cameras currently backed off after repeated placeholder responses
+        # Skip cameras currently backed off after repeated placeholder or stale responses
         if state.backoff_until is not None and state.backoff_until > now:
             stats.skipped_backoff += 1
             return
 
-        # Skip cameras whose cached Expires header is still in the future
-        if (
-            settings.respect_expires_header
-            and state.expires_at is not None
-            and state.expires_at > now
-        ):
-            stats.skipped_unexpired += 1
-            return
-
-        # Skip cameras polled within min_poll_interval_sec (persists across VM restarts)
-        if (
-            settings.min_poll_interval_sec > 0
-            and state.last_poll_at is not None
-            and (now - state.last_poll_at) < settings.min_poll_interval_sec
-        ):
-            stats.skipped_min_interval += 1
-            return
+        unexpired_rem = (
+            state.expires_at - now
+            if (
+                settings.respect_expires_header
+                and state.expires_at is not None
+                and state.expires_at > now
+            )
+            else 0.0
+        )
+        min_int_rem = (
+            (state.last_poll_at + settings.min_poll_interval_sec) - now
+            if (
+                settings.min_poll_interval_sec > 0
+                and state.last_poll_at is not None
+                and (now - state.last_poll_at) < settings.min_poll_interval_sec
+            )
+            else 0.0
+        )
+        wait_rem = max(unexpired_rem, min_int_rem)
+        if wait_rem > 0.0:
+            if wait_rem <= settings.poll_ready_wait_sec and now_fn is time.time:
+                await asyncio.sleep(wait_rem)
+                if stop_event.is_set():
+                    return
+                now = now_fn()
+            if (
+                settings.respect_expires_header
+                and state.expires_at is not None
+                and state.expires_at > now
+            ):
+                stats.skipped_unexpired += 1
+                return
+            if (
+                settings.min_poll_interval_sec > 0
+                and state.last_poll_at is not None
+                and (now - state.last_poll_at) < settings.min_poll_interval_sec
+            ):
+                stats.skipped_min_interval += 1
+                return
 
         url = cam.screenshot_address or settings.image_url_template.format(camera_id=cam.camera_id)
         req_headers: dict[str, str] = {}
@@ -291,140 +312,165 @@ async def poll_once(
         if state.last_modified:
             req_headers["If-Modified-Since"] = state.last_modified
 
-        async with semaphore:
-            if stop_event.is_set():
-                return
-            await limiter.acquire()
-            if stop_event.is_set():
-                return
+        await limiter.acquire()
+        if stop_event.is_set():
+            return
 
-            stats.requested += 1
-            poll_ts = now_fn()
-            try:
-                resp = await client.get(url, headers=req_headers)
-            except httpx.HTTPError:
-                stats.errors += 1
-                state.last_poll_at = poll_ts
-                state.consecutive_errors += 1
-                store.upsert_camera_state(state)
-                return
+        stats.requested += 1
+        poll_ts = now_fn()
+        try:
+            resp = await client.get(url, headers=req_headers)
+        except httpx.HTTPError:
+            stats.errors += 1
+            state.last_poll_at = poll_ts
+            state.consecutive_errors += 1
+            store.upsert_camera_state(state)
+            return
 
-            if resp.status_code == 429:
-                retry_after = parse_retry_after(
-                    resp.headers.get("Retry-After"),
-                    float(settings.circuit_breaker_429_pause_sec),
-                )
-                limiter.record_429(retry_after)
-                stats.rate_limited += 1
+        if resp.status_code == 429:
+            retry_after = parse_retry_after(
+                resp.headers.get("Retry-After"),
+                float(settings.circuit_breaker_429_pause_sec),
+            )
+            limiter.record_429(retry_after)
+            stats.rate_limited += 1
+            stats.circuit_breaker_tripped = True
+            stop_event.set()
+            state.last_poll_at = poll_ts
+            state.consecutive_errors += 1
+            store.upsert_camera_state(state)
+            return
+
+        if resp.status_code >= 500:
+            stats.errors += 1
+            consecutive_5xx += 1
+            state.last_poll_at = poll_ts
+            state.consecutive_errors += 1
+            store.upsert_camera_state(state)
+            if consecutive_5xx >= settings.circuit_breaker_5xx_threshold:
+                limiter.record_429(float(settings.circuit_breaker_429_pause_sec))
                 stats.circuit_breaker_tripped = True
                 stop_event.set()
-                state.last_poll_at = poll_ts
-                state.consecutive_errors += 1
-                store.upsert_camera_state(state)
-                return
+            return
 
-            if resp.status_code >= 500:
-                stats.errors += 1
-                consecutive_5xx += 1
-                state.last_poll_at = poll_ts
-                state.consecutive_errors += 1
-                store.upsert_camera_state(state)
-                if consecutive_5xx >= settings.circuit_breaker_5xx_threshold:
-                    limiter.record_429(float(settings.circuit_breaker_429_pause_sec))
-                    stats.circuit_breaker_tripped = True
-                    stop_event.set()
-                return
+        consecutive_5xx = 0
 
-            consecutive_5xx = 0
-
-            if resp.status_code == 304:
-                stats.not_modified += 1
-                expires_at = parse_http_date(resp.headers.get("Expires"))
-                state.last_poll_at = poll_ts
-                if expires_at is not None:
-                    state.expires_at = expires_at
-                state.consecutive_errors = 0
-                state.consecutive_placeholders = 0
-                state.consecutive_unchanged += 1
-                if state.consecutive_unchanged >= settings.stale_backoff_threshold:
-                    state.backoff_until = poll_ts + _stale_backoff_duration(settings)
-                else:
-                    state.backoff_until = None
-                store.upsert_camera_state(state)
-                return
-
-            if resp.status_code != 200:
-                stats.errors += 1
-                state.last_poll_at = poll_ts
-                state.consecutive_errors += 1
-                store.upsert_camera_state(state)
-                return
-
-            data = resp.content
-            sha = hashlib.sha256(data).hexdigest()
-            etag = resp.headers.get("ETag")
-            last_mod = resp.headers.get("Last-Modified")
+        if resp.status_code == 304:
+            stats.not_modified += 1
             expires_at = parse_http_date(resp.headers.get("Expires"))
-
-            state.etag = etag or state.etag
-            state.last_modified = last_mod or state.last_modified
-            state.expires_at = expires_at
             state.last_poll_at = poll_ts
+            if expires_at is not None:
+                state.expires_at = expires_at
             state.consecutive_errors = 0
-
-            if store.is_known_placeholder(sha):
-                stats.placeholders_filtered += 1
-                state.consecutive_placeholders += 1
-                if state.consecutive_placeholders >= settings.placeholder_backoff_threshold:
-                    state.backoff_until = poll_ts + float(settings.placeholder_backoff_sec)
-                store.register_placeholder(sha, note="known_placeholder_hit")
-                store.upsert_camera_state(state)
-                return
-
             state.consecutive_placeholders = 0
-
-            if state.last_sha256 and sha == state.last_sha256:
-                stats.unchanged_hash += 1
-                state.consecutive_unchanged += 1
-                if state.consecutive_unchanged >= settings.stale_backoff_threshold:
-                    state.backoff_until = poll_ts + _stale_backoff_duration(settings)
-                else:
-                    state.backoff_until = None
-                store.upsert_camera_state(state)
-                return
-
-            state.consecutive_unchanged = 0
-            state.backoff_until = None
-            state.last_sha256 = sha
+            state.consecutive_unchanged += 1
+            if state.consecutive_unchanged >= settings.stale_backoff_threshold:
+                state.backoff_until = poll_ts + _stale_backoff_duration(settings)
+            else:
+                state.backoff_until = None
             store.upsert_camera_state(state)
-            fetched.append(
-                _FetchedImage(
-                    camera=cam,
-                    data=data,
-                    sha256=sha,
-                    etag=etag,
-                    last_modified=last_mod,
-                    expires_at=expires_at,
-                    captured_at=poll_ts,
-                )
-            )
+            return
 
-    last_poll_map = store.get_camera_last_poll_map()
-    ordered_cameras = [
-        cam
-        for _, cam in sorted(
-            enumerate(cameras),
-            key=lambda pair: (
-                0 if last_poll_map.get(pair[1].camera_id) is None else 1,
-                float(last_poll_map.get(pair[1].camera_id) or 0.0),
-                pair[0],
-            ),
+        if resp.status_code != 200:
+            stats.errors += 1
+            state.last_poll_at = poll_ts
+            state.consecutive_errors += 1
+            store.upsert_camera_state(state)
+            return
+
+        data = resp.content
+        sha = hashlib.sha256(data).hexdigest()
+        etag = resp.headers.get("ETag")
+        last_mod = resp.headers.get("Last-Modified")
+        expires_at = parse_http_date(resp.headers.get("Expires"))
+
+        state.etag = etag or state.etag
+        state.last_modified = last_mod or state.last_modified
+        state.expires_at = expires_at
+        state.last_poll_at = poll_ts
+        state.consecutive_errors = 0
+
+        if store.is_known_placeholder(sha):
+            stats.placeholders_filtered += 1
+            state.consecutive_placeholders += 1
+            if state.consecutive_placeholders >= settings.placeholder_backoff_threshold:
+                state.backoff_until = poll_ts + float(settings.placeholder_backoff_sec)
+            store.register_placeholder(sha, note="known_placeholder_hit")
+            store.upsert_camera_state(state)
+            return
+
+        state.consecutive_placeholders = 0
+
+        if state.last_sha256 and sha == state.last_sha256:
+            stats.unchanged_hash += 1
+            state.consecutive_unchanged += 1
+            if state.consecutive_unchanged >= settings.stale_backoff_threshold:
+                state.backoff_until = poll_ts + _stale_backoff_duration(settings)
+            else:
+                state.backoff_until = None
+            store.upsert_camera_state(state)
+            return
+
+        state.consecutive_unchanged = 0
+        state.backoff_until = None
+        state.last_sha256 = sha
+        store.upsert_camera_state(state)
+        fetched.append(
+            _FetchedImage(
+                camera=cam,
+                data=data,
+                sha256=sha,
+                etag=etag,
+                last_modified=last_mod,
+                expires_at=expires_at,
+                captured_at=poll_ts,
+            )
         )
-    ]
+
+    schedule_map = store.get_camera_schedule_map()
+    start_now = now_fn()
+    active_entries: list[tuple[tuple[int, float, float, int], CameraRecord]] = []
+    for idx, cam in enumerate(cameras):
+        last_poll_at, expires_at, backoff_until = schedule_map.get(
+            cam.camera_id, (None, None, None)
+        )
+        if backoff_until is not None and backoff_until > start_now:
+            stats.skipped_backoff += 1
+            continue
+        if last_poll_at is None:
+            key = (0, 0.0, 0.0, idx)
+        else:
+            ready_at = max(
+                float(expires_at)
+                if (settings.respect_expires_header and expires_at is not None)
+                else 0.0,
+                (float(last_poll_at) + float(settings.min_poll_interval_sec))
+                if settings.min_poll_interval_sec > 0
+                else 0.0,
+            )
+            key = (1, ready_at, float(last_poll_at), idx)
+        active_entries.append((key, cam))
+
+    active_entries.sort(key=lambda pair: pair[0])
+    queue: asyncio.Queue[CameraRecord] = asyncio.Queue()
+    for _, cam in active_entries:
+        queue.put_nowait(cam)
+
+    async def _worker() -> None:
+        while not stop_event.is_set():
+            try:
+                cam = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            try:
+                await _fetch_camera(cam)
+            finally:
+                queue.task_done()
 
     try:
-        tasks = [asyncio.create_task(_fetch_camera(cam)) for cam in ordered_cameras]
-        await asyncio.gather(*tasks)
+        worker_count = min(settings.max_concurrency, len(active_entries))
+        if worker_count > 0:
+            await asyncio.gather(*[asyncio.create_task(_worker()) for _ in range(worker_count)])
     finally:
         if owns_client:
             await client.aclose()

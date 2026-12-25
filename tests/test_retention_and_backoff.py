@@ -639,3 +639,66 @@ def test_stale_backoff_duration_jitter() -> None:
     assert all(3000.0 <= s <= 4200.0 for s in samples)
     assert len(set(samples)) > 1
 
+
+@pytest.mark.asyncio
+async def test_poll_once_evaluates_expires_just_in_time_and_sorts_by_ready_at(
+    tmp_path: Path,
+) -> None:
+    from tesla_osint.storage import CameraState
+
+    jpg_early = _jpeg_bytes((200, 170, 95))
+    jpg_late = _jpeg_bytes((195, 165, 90))
+    requested_order: list[str] = []
+    now = [1001.0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cam_id = "cam_early" if "cam_early" in str(request.url) else "cam_late"
+        requested_order.append(cam_id)
+        # Simulate queue elapsed time during the cycle so cam_late expires before its turn
+        if cam_id == "cam_early":
+            now[0] = 1003.0
+            return httpx.Response(200, content=jpg_early)
+        return httpx.Response(200, content=jpg_late)
+
+    settings = Settings(
+        data_dir=tmp_path,
+        min_poll_interval_sec=0,
+        max_concurrency=1,
+        jitter_ms_min=0,
+        jitter_ms_max=0,
+        respect_expires_header=True,
+    )
+    cam_late = CameraRecord(camera_id="cam_late", location_name="Late")
+    cam_early = CameraRecord(camera_id="cam_early", location_name="Early")
+    limiter = SlidingWindowRateLimiter(
+        max_requests_per_5min=100,
+        max_rps=100.0,
+        jitter_ms_min=0,
+        jitter_ms_max=0,
+        sleep=lambda _s: _noop_coro(),
+    )
+
+    with StateStore(settings.db_path) as store:
+        store.upsert_camera_state(
+            CameraState(camera_id="cam_early", last_poll_at=1000.0, expires_at=1000.0)
+        )
+        store.upsert_camera_state(
+            CameraState(camera_id="cam_late", last_poll_at=1005.0, expires_at=1002.0)
+        )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            stats = await poll_once(
+                [cam_late, cam_early],
+                settings,
+                store,
+                client=client,
+                limiter=limiter,
+                now_fn=lambda: now[0],
+                upload_raw=False,
+            )
+
+        assert requested_order == ["cam_early", "cam_late"]
+        assert stats.requested == 2
+        assert stats.skipped_unexpired == 0
+        assert stats.saved == 2
+

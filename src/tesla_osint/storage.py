@@ -194,6 +194,18 @@ class StateStore:
         rows = self._conn.execute("SELECT camera_id, last_poll_at FROM camera_state").fetchall()
         return {str(r["camera_id"]): r["last_poll_at"] for r in rows}
 
+    def get_camera_schedule_map(
+        self,
+    ) -> dict[str, tuple[float | None, float | None, float | None]]:
+        """Return camera_id -> (last_poll_at, expires_at, backoff_until) for phase-locked polling."""
+        rows = self._conn.execute(
+            "SELECT camera_id, last_poll_at, expires_at, backoff_until FROM camera_state"
+        ).fetchall()
+        return {
+            str(r["camera_id"]): (r["last_poll_at"], r["expires_at"], r["backoff_until"])
+            for r in rows
+        }
+
     def upsert_camera_state(self, state: CameraState) -> None:
         self._conn.execute(
             """

@@ -39,6 +39,8 @@ docker run -d \
   -e TESLA_OSINT_VERTEX_LOCATION=global \
   -e TESLA_OSINT_GEMINI_SCREEN_MODEL=gemini-3.5-flash-lite \
   -e TESLA_OSINT_MAX_RPS=2.5 \
+  -e TESLA_OSINT_JITTER_MS_MIN=10 \
+  -e TESLA_OSINT_JITTER_MS_MAX=30 \
   -e TESLA_OSINT_MAX_CONCURRENCY=6 \
   "${IMAGE}" \
   daemon \
