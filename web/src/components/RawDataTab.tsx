@@ -1,8 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CandidateRecord,
   PagedResponse,
+  PipelineFlowSummary,
   SummaryPayload,
+  TimelineGranularity,
+  TimelinePayload,
+  TimeRangeSelection,
   TimeZoneKey,
 } from '../types/osint';
 import {
@@ -17,6 +21,7 @@ import {
 } from '../utils/format';
 import { CandidateImage, type MediaSourceMode } from './CandidateImage';
 import { PipelineSankey, type SankeyFilterValue } from './PipelineSankey';
+import { formatSelectionLabel, PipelineTimeline } from './PipelineTimeline';
 
 interface RawDataTabProps {
   summary: SummaryPayload | null;
@@ -41,6 +46,13 @@ export function RawDataTab({
   onSelectCandidateId,
   onOpenCandidateLightbox,
 }: RawDataTabProps) {
+  // Timeline state
+  const [granularity, setGranularity] = useState<TimelineGranularity>('hour');
+  const [timelineData, setTimelineData] = useState<TimelinePayload | null>(null);
+  const [timelineLoading, setTimelineLoading] = useState(false);
+  const [timeSelection, setTimeSelection] = useState<TimeRangeSelection>(null);
+  const [filteredFlow, setFilteredFlow] = useState<PipelineFlowSummary | null>(null);
+
   // Candidates state
   const [verdict, setVerdict] = useState<string>('confirmed_cybercab');
   const [humanLabel, setHumanLabel] = useState<string>('all');
@@ -58,6 +70,57 @@ export function RawDataTab({
   const [showJson, setShowJson] = useState(false);
   const [copied, setCopied] = useState(false);
   const autoSelectFirstRef = useRef(false);
+
+  // Refresh timeline whenever granularity, manual refreshTick, or latest frame timestamp changes
+  const latestFrameIso = summary?.frames.maxCapturedAt ?? '';
+  useEffect(() => {
+    const ctrl = new AbortController();
+    setTimelineLoading(true);
+    fetch(`/api/timeline?granularity=${encodeURIComponent(granularity)}`, { signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((payload: TimelinePayload | null) => {
+        if (!ctrl.signal.aborted && payload) setTimelineData(payload);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!ctrl.signal.aborted) setTimelineLoading(false);
+      });
+    return () => ctrl.abort();
+  }, [granularity, refreshTick, latestFrameIso]);
+
+  const { activeStartTs, activeEndTs, activePeriodLabel } = useMemo(() => {
+    if (!timelineData || !timeSelection || timelineData.buckets.length === 0) {
+      return { activeStartTs: null, activeEndTs: null, activePeriodLabel: null };
+    }
+    const maxIdx = timelineData.buckets.length - 1;
+    const lo = Math.max(0, Math.min(maxIdx, timeSelection.startIdx));
+    const hi = Math.max(lo, Math.min(maxIdx, timeSelection.endIdx));
+    return {
+      activeStartTs: timelineData.buckets[lo].startSec,
+      activeEndTs: timelineData.buckets[hi].endSec,
+      activePeriodLabel: formatSelectionLabel(timelineData, { startIdx: lo, endIdx: hi }),
+    };
+  }, [timelineData, timeSelection]);
+
+  // Fetch scoped Sankey flow when a time subset is selected
+  useEffect(() => {
+    if (activeStartTs == null || activeEndTs == null) {
+      setFilteredFlow(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    fetch(`/api/pipeline-flow?startTs=${activeStartTs}&endTs=${activeEndTs}`, {
+      signal: ctrl.signal,
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((payload: { pipelineFlow?: PipelineFlowSummary } | null) => {
+        if (!ctrl.signal.aborted && payload?.pipelineFlow) {
+          setFilteredFlow(payload.pipelineFlow);
+        }
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [activeStartTs, activeEndTs, refreshTick, latestFrameIso]);
 
   useEffect(() => {
     const trimmed = searchInput.trim();
@@ -83,6 +146,8 @@ export function RawDataTab({
         sort,
       });
       if (search) params.set('q', search);
+      if (activeStartTs != null) params.set('startTs', String(activeStartTs));
+      if (activeEndTs != null) params.set('endTs', String(activeEndTs));
       const res = await fetch(`/api/candidates?${params.toString()}`);
       if (!res.ok) throw new Error(`Failed to load candidates (${res.status})`);
       const payload = (await res.json()) as PagedResponse<CandidateRecord>;
@@ -98,7 +163,18 @@ export function RawDataTab({
     } finally {
       setCandLoading(false);
     }
-  }, [candOffset, verdict, humanLabel, minHeuristic, sort, search, refreshTick, onSelectCandidateId]);
+  }, [
+    candOffset,
+    verdict,
+    humanLabel,
+    minHeuristic,
+    sort,
+    search,
+    activeStartTs,
+    activeEndTs,
+    refreshTick,
+    onSelectCandidateId,
+  ]);
 
   useEffect(() => {
     void fetchCandidates();
@@ -167,16 +243,41 @@ export function RawDataTab({
     }
   };
 
+  const handleGranularityChange = (next: TimelineGranularity) => {
+    if (next === granularity) return;
+    autoSelectFirstRef.current = true;
+    setGranularity(next);
+    setTimeSelection(null);
+    setCandOffset(0);
+  };
+
+  const handleTimeSelectionChange = (next: TimeRangeSelection) => {
+    autoSelectFirstRef.current = true;
+    setTimeSelection(next);
+    setCandOffset(0);
+  };
+
   return (
     <section className="tab-view" aria-label="Pipeline flow and sightings">
       {/* Interactive Sankey Pipeline Visualization */}
       <PipelineSankey
-        flow={summary?.pipelineFlow}
+        flow={timeSelection ? (filteredFlow ?? summary?.pipelineFlow) : summary?.pipelineFlow}
         models={summary?.models}
         detShort={detShort}
         vlmShort={vlmShort}
         activeFilter={verdict}
+        periodLabel={activePeriodLabel}
         onSelectFilter={handleSankeyFilter}
+      />
+
+      {/* Interactive True Positives Timeline Bar Plot */}
+      <PipelineTimeline
+        data={timelineData}
+        loading={timelineLoading}
+        granularity={granularity}
+        onGranularityChange={handleGranularityChange}
+        selection={timeSelection}
+        onSelectionChange={handleTimeSelectionChange}
       />
 
       {/* Active Filter Bar */}

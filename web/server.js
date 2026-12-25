@@ -17,7 +17,9 @@ import {
   getFrameOtherNormBboxes,
   getHealth,
   getMapData,
+  getPipelineFlow,
   getSummary,
+  getTimeline,
   queryCandidates,
   querySightings,
 } from './lib/store.js';
@@ -291,8 +293,34 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (pathname === '/api/timeline') {
+      await ensureFresh(false);
+      const data = getTimeline(url.searchParams.get('granularity') || 'hour');
+      sendJson(res, 200, data);
+      return;
+    }
+
+    if (pathname === '/api/pipeline-flow') {
+      await ensureFresh(false);
+      const rawStart = url.searchParams.get('startTs');
+      const rawEnd = url.searchParams.get('endTs');
+      const startTs = rawStart != null && rawStart !== '' ? Number.parseFloat(rawStart) : null;
+      const endTs = rawEnd != null && rawEnd !== '' ? Number.parseFloat(rawEnd) : null;
+      const pipelineFlow = getPipelineFlow({ startTs, endTs });
+      sendJson(res, 200, {
+        startTs: Number.isFinite(startTs) && startTs > 0 ? startTs : null,
+        endTs: Number.isFinite(endTs) && endTs > 0 ? endTs : null,
+        pipelineFlow,
+      });
+      return;
+    }
+
     if (pathname === '/api/candidates') {
       await ensureFresh(false);
+      const rawStart = url.searchParams.get('startTs');
+      const rawEnd = url.searchParams.get('endTs');
+      const startTs = rawStart != null && rawStart !== '' ? Number.parseFloat(rawStart) : null;
+      const endTs = rawEnd != null && rawEnd !== '' ? Number.parseFloat(rawEnd) : null;
       const data = queryCandidates({
         q: url.searchParams.get('q') || '',
         camera: url.searchParams.get('camera') || '',
@@ -300,6 +328,8 @@ const server = http.createServer(async (req, res) => {
         humanLabel: url.searchParams.get('humanLabel') || 'all',
         minHeuristic: Number.parseFloat(url.searchParams.get('minHeuristic') || '0'),
         sort: url.searchParams.get('sort') || 'newest',
+        startTs,
+        endTs,
         limit: Number.parseInt(url.searchParams.get('limit') || '50', 10),
         offset: Number.parseInt(url.searchParams.get('offset') || '0', 10),
       });

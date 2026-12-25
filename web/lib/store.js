@@ -9,6 +9,11 @@ import {
   parseGsUri,
 } from './gcs.js';
 import { isPublicCybercabCandidate } from './privacy.js';
+import {
+  buildAustinBuckets,
+  findBucketIndex,
+  normalizeGranularity,
+} from './timeBuckets.js';
 
 const CACHE_DIR = process.env.TESLA_OSINT_WEB_CACHE || '/tmp/tesla-osint-web';
 const DB_LOCAL_PATH = path.join(CACHE_DIR, 'state.db');
@@ -429,6 +434,237 @@ function buildTimeline(conn, minTs, maxTs) {
   return [...map.values()];
 }
 
+function normalizeEpochBound(val) {
+  if (val == null || val === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * Compute pipeline flow counts for the Sankey diagram, optionally scoped to [startTs, endTs).
+ * @param {{ startTs?: number | null; endTs?: number | null }} [opts]
+ */
+export function getPipelineFlow(opts = {}) {
+  const conn = getDb();
+  const startTs = normalizeEpochBound(opts.startTs);
+  const endTs = normalizeEpochBound(opts.endTs);
+  const isScoped = startTs != null || endTs != null;
+
+  const frameClauses = [];
+  const frameParams = [];
+  if (startTs != null) {
+    frameClauses.push('captured_at >= ?');
+    frameParams.push(startTs);
+  }
+  if (endTs != null) {
+    frameClauses.push('captured_at < ?');
+    frameParams.push(endTs);
+  }
+  const frameWhere = frameClauses.length > 0 ? `WHERE ${frameClauses.join(' AND ')}` : '';
+
+  const joinClauses = [];
+  const joinParams = [];
+  if (startTs != null) {
+    joinClauses.push('f.captured_at >= ?');
+    joinParams.push(startTs);
+  }
+  if (endTs != null) {
+    joinClauses.push('f.captured_at < ?');
+    joinParams.push(endTs);
+  }
+  const joinWhere = joinClauses.length > 0 ? `WHERE ${joinClauses.join(' AND ')}` : '';
+  const joinAnd = joinClauses.length > 0 ? `AND ${joinClauses.join(' AND ')}` : '';
+
+  const frameRow = conn
+    .prepare(`SELECT COUNT(*) AS total, SUM(COALESCE(vehicle_count, 0)) AS total_vehicles FROM frames ${frameWhere}`)
+    .get(...frameParams);
+
+  const stage2MinScore = getStage2MinScore();
+  const minCropDim = 56;
+  const candRow = conn
+    .prepare(`
+      SELECT
+        COUNT(*) AS total,
+        SUM(CASE WHEN c.vlm_verdict IS NOT NULL THEN 1 ELSE 0 END) AS vlm_screened,
+        SUM(CASE WHEN c.vlm_verdict = 'confirmed_cybercab' THEN 1 ELSE 0 END) AS confirmed_cybercab,
+        SUM(CASE WHEN c.vlm_verdict = 'possible_needs_review' THEN 1 ELSE 0 END) AS needs_review,
+        SUM(CASE WHEN c.vlm_verdict = 'unidentifiable' THEN 1 ELSE 0 END) AS unidentifiable,
+        SUM(CASE WHEN c.vlm_verdict = 'not_cybercab' THEN 1 ELSE 0 END) AS not_cybercab,
+        SUM(CASE WHEN c.vlm_verdict IS NULL AND (c.heuristic_score < 0.32 OR MIN(c.crop_width, c.crop_height) < ? OR (c.embedding_score IS NOT NULL AND c.embedding_score < ?)) THEN 1 ELSE 0 END) AS below_gate,
+        SUM(CASE WHEN c.vlm_verdict IS NULL AND c.heuristic_score >= 0.32 AND MIN(c.crop_width, c.crop_height) >= ? AND (c.embedding_score IS NULL OR c.embedding_score >= ?) THEN 1 ELSE 0 END) AS queued_vlm,
+        SUM(CASE WHEN c.vlm_verdict IS NULL AND c.heuristic_score >= 0.32 AND MIN(c.crop_width, c.crop_height) >= ? AND c.embedding_score IS NOT NULL AND c.embedding_score < ? THEN 1 ELSE 0 END) AS stage2_filtered
+      FROM candidates c
+      JOIN frames f ON f.frame_id = c.frame_id
+      ${joinWhere}
+    `)
+    .get(
+      minCropDim,
+      stage2MinScore,
+      minCropDim,
+      stage2MinScore,
+      minCropDim,
+      stage2MinScore,
+      ...joinParams
+    );
+
+  const labeledIds = new Set(gcsHumanLabels.keys());
+  const dbLabeledRows = conn
+    .prepare(`
+      SELECT c.candidate_id, c.vlm_verdict, c.human_label
+      FROM candidates c
+      JOIN frames f ON f.frame_id = c.frame_id
+      WHERE c.human_label IS NOT NULL ${joinAnd}
+    `)
+    .all(...joinParams);
+  /** @type {Map<string, { verdict: string | null; label: string }>} */
+  const humanMerged = new Map();
+  for (const r of dbLabeledRows) {
+    humanMerged.set(String(r.candidate_id), {
+      verdict: r.vlm_verdict ? String(r.vlm_verdict) : null,
+      label: normalizeHumanLabel(r.human_label),
+    });
+  }
+  const missingIds = [...labeledIds].filter((id) => !humanMerged.has(id));
+  if (missingIds.length > 0) {
+    const chunkSize = 400;
+    for (let i = 0; i < missingIds.length; i += chunkSize) {
+      const chunk = missingIds.slice(i, i + chunkSize);
+      const rows = conn
+        .prepare(`
+          SELECT c.candidate_id, c.vlm_verdict
+          FROM candidates c
+          JOIN frames f ON f.frame_id = c.frame_id
+          WHERE c.candidate_id IN (${chunk.map(() => '?').join(',')}) ${joinAnd}
+        `)
+        .all(...chunk, ...joinParams);
+      for (const r of rows) {
+        const cid = String(r.candidate_id);
+        const lbl = gcsHumanLabels.get(cid);
+        if (lbl) {
+          humanMerged.set(cid, {
+            verdict: r.vlm_verdict ? String(r.vlm_verdict) : null,
+            label: normalizeHumanLabel(lbl),
+          });
+        }
+      }
+    }
+  }
+
+  let confirmedAndHumanPos = 0;
+  let scopedTruePos = 0;
+  let scopedHardNeg = 0;
+  let scopedUnident = 0;
+  for (const entry of humanMerged.values()) {
+    if (entry.label === 'tesla_cybercab') scopedTruePos += 1;
+    else if (entry.label === 'hard_negative') scopedHardNeg += 1;
+    else if (entry.label === 'unidentifiable') scopedUnident += 1;
+    if (entry.verdict === 'confirmed_cybercab' && entry.label === 'tesla_cybercab') {
+      confirmedAndHumanPos += 1;
+    }
+  }
+
+  const humanLabelCounts = isScoped ? null : buildHumanLabelMapCounts(conn);
+  const framesTotal = Number(frameRow.total || 0);
+  const vehiclesDetected = Number(frameRow.total_vehicles || 0);
+  const candidatesSaved = Number(candRow.total || 0);
+  const vlmScreened = Number(candRow.vlm_screened || 0);
+  const confirmedCybercab = Number(candRow.confirmed_cybercab || 0);
+  const needsHumanReview = Number(candRow.needs_review || 0);
+  const unidentifiableCount = Number(candRow.unidentifiable || 0);
+  const rejectedNotCybercab = Number(candRow.not_cybercab || 0);
+  const otherVerdicts = Math.max(
+    0,
+    vlmScreened - (confirmedCybercab + needsHumanReview + unidentifiableCount + rejectedNotCybercab)
+  );
+
+  return {
+    framesPolled: framesTotal,
+    vehiclesDetected,
+    stage1FilteredOut: Math.max(0, vehiclesDetected - candidatesSaved),
+    candidatesSaved,
+    belowVlmGate: Number(candRow.below_gate || 0),
+    queuedForVlm: Number(candRow.queued_vlm || 0),
+    stage2Filtered: Number(candRow.stage2_filtered || 0),
+    stage2MinScore,
+    vlmScreened,
+    confirmedCybercab,
+    needsHumanReview,
+    unidentifiable: unidentifiableCount,
+    rejectedNotCybercab,
+    otherVerdicts,
+    humanAudit: {
+      humanTruePositives: humanLabelCounts ? Number(humanLabelCounts.tesla_cybercab || 0) : scopedTruePos,
+      humanHardNegatives: humanLabelCounts ? Number(humanLabelCounts.hard_negative || 0) : scopedHardNeg,
+      humanUnidentifiable: humanLabelCounts ? Number(humanLabelCounts.unidentifiable || 0) : scopedUnident,
+      confirmedAndHumanPos,
+      confirmedUnreviewed: Math.max(0, confirmedCybercab - confirmedAndHumanPos),
+    },
+  };
+}
+
+/**
+ * Return continuous Austin CT buckets of true positive counts for 1h, 1d, or 1w aggregates.
+ * @param {string} [granularityInput]
+ */
+export function getTimeline(granularityInput = 'hour') {
+  const conn = getDb();
+  const granularity = normalizeGranularity(granularityInput);
+  const bounds = conn
+    .prepare('SELECT MIN(captured_at) AS min_ts, MAX(captured_at) AS max_ts FROM frames')
+    .get();
+  const minSec = bounds?.min_ts != null ? Number(bounds.min_ts) : null;
+  const maxSec = bounds?.max_ts != null ? Number(bounds.max_ts) : null;
+  const buckets = buildAustinBuckets(minSec, maxSec, granularity);
+
+  let totalTruePositives = 0;
+  let maxBucketCount = 0;
+
+  if (buckets.length > 0) {
+    const hitRows = conn
+      .prepare(`
+        SELECT f.captured_at, c.vlm_verdict
+        FROM candidates c
+        JOIN frames f ON f.frame_id = c.frame_id
+        WHERE c.vlm_verdict IN ('confirmed_cybercab', 'possible_needs_review')
+      `)
+      .all();
+
+    for (const r of hitRows) {
+      const ts = Number(r.captured_at);
+      if (!Number.isFinite(ts)) continue;
+      const idx = findBucketIndex(buckets, ts);
+      if (idx < 0) continue;
+      if (r.vlm_verdict === 'confirmed_cybercab') {
+        buckets[idx].truePositives += 1;
+        totalTruePositives += 1;
+      } else if (r.vlm_verdict === 'possible_needs_review') {
+        buckets[idx].reviewCount += 1;
+      }
+    }
+
+    const frameRows = conn
+      .prepare('SELECT CAST(captured_at / 3600 AS INTEGER) * 3600 AS h, COUNT(*) AS n FROM frames GROUP BY h')
+      .all();
+    for (const r of frameRows) {
+      const idx = findBucketIndex(buckets, Number(r.h));
+      if (idx >= 0) buckets[idx].frames += Number(r.n || 0);
+    }
+
+    for (const b of buckets) {
+      if (b.truePositives > maxBucketCount) maxBucketCount = b.truePositives;
+    }
+  }
+
+  return {
+    granularity,
+    minSec,
+    maxSec,
+    totalTruePositives,
+    maxBucketCount,
+    buckets,
+  };
+}
+
 export function getHealth() {
   const conn = getDb();
   const frames = Number(conn.prepare('SELECT COUNT(*) AS n FROM frames').get().n || 0);
@@ -550,72 +786,12 @@ export function getSummary() {
 
   const humanLabelCounts = buildHumanLabelMapCounts(conn);
   const humanTotal = Object.values(humanLabelCounts).reduce((a, b) => a + b, 0);
-
-  const stage2MinScore = getStage2MinScore();
-  const minCropDim = 56;
-  const gateRow = conn
-    .prepare(`
-      SELECT
-        SUM(CASE WHEN vlm_verdict IS NULL AND (heuristic_score < 0.32 OR MIN(crop_width, crop_height) < ? OR (embedding_score IS NOT NULL AND embedding_score < ?)) THEN 1 ELSE 0 END) AS below_gate,
-        SUM(CASE WHEN vlm_verdict IS NULL AND heuristic_score >= 0.32 AND MIN(crop_width, crop_height) >= ? AND (embedding_score IS NULL OR embedding_score >= ?) THEN 1 ELSE 0 END) AS queued_vlm,
-        SUM(CASE WHEN vlm_verdict IS NULL AND heuristic_score >= 0.32 AND MIN(crop_width, crop_height) >= ? AND embedding_score IS NOT NULL AND embedding_score < ? THEN 1 ELSE 0 END) AS stage2_filtered
-      FROM candidates
-    `)
-    .get(minCropDim, stage2MinScore, minCropDim, stage2MinScore, minCropDim, stage2MinScore);
-
-  const labeledIds = new Set(gcsHumanLabels.keys());
-  const dbLabeledRows = conn
-    .prepare('SELECT candidate_id, vlm_verdict, human_label FROM candidates WHERE human_label IS NOT NULL')
-    .all();
-  /** @type {Map<string, { verdict: string | null; label: string }>} */
-  const humanMerged = new Map();
-  for (const r of dbLabeledRows) {
-    humanMerged.set(String(r.candidate_id), {
-      verdict: r.vlm_verdict ? String(r.vlm_verdict) : null,
-      label: normalizeHumanLabel(r.human_label),
-    });
-  }
-  const missingIds = [...labeledIds].filter((id) => !humanMerged.has(id));
-  if (missingIds.length > 0) {
-    const chunkSize = 400;
-    for (let i = 0; i < missingIds.length; i += chunkSize) {
-      const chunk = missingIds.slice(i, i + chunkSize);
-      const rows = conn
-        .prepare(
-          `SELECT candidate_id, vlm_verdict FROM candidates WHERE candidate_id IN (${chunk.map(() => '?').join(',')})`
-        )
-        .all(...chunk);
-      for (const r of rows) {
-        const cid = String(r.candidate_id);
-        const lbl = gcsHumanLabels.get(cid);
-        if (lbl) {
-          humanMerged.set(cid, {
-            verdict: r.vlm_verdict ? String(r.vlm_verdict) : null,
-            label: normalizeHumanLabel(lbl),
-          });
-        }
-      }
-    }
-  }
-  let confirmedAndHumanPos = 0;
-  for (const entry of humanMerged.values()) {
-    if (entry.verdict === 'confirmed_cybercab' && entry.label === 'tesla_cybercab') {
-      confirmedAndHumanPos += 1;
-    }
-  }
+  const pipelineFlow = getPipelineFlow();
 
   const framesTotal = Number(frameRow.total || 0);
   const vehiclesDetected = Number(frameRow.total_vehicles || 0);
   const candidatesSaved = Number(candAgg.total || 0);
   const vlmScreened = Number(candAgg.vlm_screened || 0);
-  const confirmedCybercab = Number(verdictCounts.confirmed_cybercab || 0);
-  const needsHumanReview = Number(verdictCounts.possible_needs_review || 0);
-  const unidentifiableCount = Number(verdictCounts.unidentifiable || 0);
-  const rejectedNotCybercab = Number(verdictCounts.not_cybercab || 0);
-  const otherVerdicts = Math.max(
-    0,
-    vlmScreened - (confirmedCybercab + needsHumanReview + unidentifiableCount + rejectedNotCybercab)
-  );
 
   const minTs = frameRow.min_ts != null ? Number(frameRow.min_ts) : null;
   const maxTs = frameRow.max_ts != null ? Number(frameRow.max_ts) : null;
@@ -645,29 +821,7 @@ export function getSummary() {
       humanLabelCounts,
       humanLabeledTotal: humanTotal,
     },
-    pipelineFlow: {
-      framesPolled: framesTotal,
-      vehiclesDetected,
-      stage1FilteredOut: Math.max(0, vehiclesDetected - candidatesSaved),
-      candidatesSaved,
-      belowVlmGate: Number(gateRow.below_gate || 0),
-      queuedForVlm: Number(gateRow.queued_vlm || 0),
-      stage2Filtered: Number(gateRow.stage2_filtered || 0),
-      stage2MinScore,
-      vlmScreened,
-      confirmedCybercab,
-      needsHumanReview,
-      unidentifiable: unidentifiableCount,
-      rejectedNotCybercab,
-      otherVerdicts,
-      humanAudit: {
-        humanTruePositives: Number(humanLabelCounts.tesla_cybercab || 0),
-        humanHardNegatives: Number(humanLabelCounts.hard_negative || 0),
-        humanUnidentifiable: Number(humanLabelCounts.unidentifiable || 0),
-        confirmedAndHumanPos,
-        confirmedUnreviewed: Math.max(0, confirmedCybercab - confirmedAndHumanPos),
-      },
-    },
+    pipelineFlow,
     confirmedStats: {
       confirmedCount: Number(confirmedRow.confirmed_count || 0),
       reviewCount: Number(confirmedRow.review_count || 0),
@@ -812,6 +966,18 @@ function buildCandidateWhereClause(opts) {
     }
   }
 
+  const startTs = normalizeEpochBound(opts.startTs);
+  if (startTs != null) {
+    clauses.push('f.captured_at >= ?');
+    params.push(startTs);
+  }
+
+  const endTs = normalizeEpochBound(opts.endTs);
+  if (endTs != null) {
+    clauses.push('f.captured_at < ?');
+    params.push(endTs);
+  }
+
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   return { whereSql, params };
 }
@@ -871,6 +1037,8 @@ export function queryCandidates(opts) {
     minHeuristic: opts.minHeuristic,
     humanLabel: opts.humanLabel,
     q: opts.q,
+    startTs: opts.startTs,
+    endTs: opts.endTs,
   });
 
   let orderBy = 'f.captured_at DESC, c.candidate_id DESC';

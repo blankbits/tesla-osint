@@ -292,3 +292,29 @@ export interface AssetsPayload {
   latestManifest: Record<string, unknown> | null;
   humanLabelCount: number;
 }
+
+export type TimelineGranularity = 'hour' | 'day' | 'week';
+
+export interface TimelineBarBucket {
+  startSec: number;
+  endSec: number;
+  startIso: string;
+  endIso: string;
+  label: string;
+  axisLabel: string;
+  shortRangeLabel: string;
+  truePositives: number;
+  reviewCount: number;
+  frames: number;
+}
+
+export interface TimelinePayload {
+  granularity: TimelineGranularity;
+  minSec: number | null;
+  maxSec: number | null;
+  totalTruePositives: number;
+  maxBucketCount: number;
+  buckets: TimelineBarBucket[];
+}
+
+export type TimeRangeSelection = { startIdx: number; endIdx: number } | null;

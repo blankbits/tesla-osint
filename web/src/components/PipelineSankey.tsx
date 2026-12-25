@@ -20,6 +20,7 @@ interface PipelineSankeyProps {
   detShort: string;
   vlmShort: string;
   activeFilter: string;
+  periodLabel?: string | null;
   onSelectFilter: (filter: SankeyFilterValue) => void;
 }
 
@@ -103,6 +104,7 @@ export function PipelineSankey({
   detShort,
   vlmShort,
   activeFilter,
+  periodLabel,
   onSelectFilter,
 }: PipelineSankeyProps) {
   const [hovered, setHovered] = useState<string | null>(null);
@@ -139,7 +141,7 @@ export function PipelineSankey({
       label: 'Vehicles Detected',
       sublabel: `${formatNumber(flow.framesPolled)} frames`,
       count: flow.vehiclesDetected,
-      pctText: '100%',
+      pctText: flow.vehiclesDetected > 0 ? '100%' : '0%',
       color: '#38bdf8',
       labelSide: 'left',
     };
@@ -513,6 +515,9 @@ export function PipelineSankey({
       <div className="sankey-header">
         <div className="sankey-title-group">
           <span className="sankey-title">Data Pipeline Flow</span>
+          {periodLabel && (
+            <span className="sankey-period-pill mono">{periodLabel}</span>
+          )}
           <span className="sankey-hint mono">
             {hoveredLink
               ? `${hoveredLink.label}: ${formatNumber(hoveredLink.count)} (${hoveredLink.pctOfParent})`
@@ -613,7 +618,17 @@ export function PipelineSankey({
                     key={link.id}
                     d={makeRibbonPath(link)}
                     fill={link.color}
-                    fillOpacity={isSelected ? 0.56 : isHovered ? 0.52 : dimmed ? 0.1 : 0.28}
+                    fillOpacity={
+                      link.count === 0
+                        ? 0.05
+                        : isSelected
+                          ? 0.56
+                          : isHovered
+                            ? 0.52
+                            : dimmed
+                              ? 0.1
+                              : 0.28
+                    }
                     className={link.filterKey ? 'sankey-link clickable' : 'sankey-link'}
                     onMouseEnter={() => setHovered(link.id)}
                     onMouseLeave={() => setHovered(null)}
