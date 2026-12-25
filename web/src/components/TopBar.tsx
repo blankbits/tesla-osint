@@ -41,7 +41,8 @@ export function TopBar({
     return () => window.clearInterval(id);
   }, []);
 
-  let updatedText = 'Connecting…';
+  let dateTimeText = '';
+  let relText = '';
   let freshnessClass = 'is-fresh';
   let tooltip = 'Connecting to Austin camera feed…';
 
@@ -49,12 +50,11 @@ export function TopBar({
     const parsedMs = Date.parse(lastUpdatedAt);
     const md = formatDateMonthDay(lastUpdatedAt, timezone);
     const hm = formatShortTime(lastUpdatedAt, timezone);
-    const rel = formatRelative(lastUpdatedAt, nowMs);
-    if (md && hm) {
-      updatedText = rel ? `${md}, ${hm} ${timezone} · ${rel}` : `${md}, ${hm} ${timezone}`;
-    } else {
-      updatedText = `${formatTimestamp(lastUpdatedAt, timezone)} ${timezone}`;
-    }
+    relText = formatRelative(lastUpdatedAt, nowMs);
+    dateTimeText =
+      md && hm
+        ? `${md}, ${hm} ${timezone}`
+        : `${formatTimestamp(lastUpdatedAt, timezone)} ${timezone}`;
     if (!Number.isNaN(parsedMs)) {
       const ageMin = (nowMs - parsedMs) / 60_000;
       if (ageMin >= 30) freshnessClass = 'is-stale';
@@ -62,6 +62,25 @@ export function TopBar({
     }
     tooltip = `Latest Austin camera frame: ${formatTimestamp(lastUpdatedAt, timezone)} ${timezone} · Auto-refreshes every 60s`;
   }
+
+  const renderUpdatedContent = () =>
+    lastUpdatedAt ? (
+      <>
+        <span className="top-updated-label">Updated:</span>{' '}
+        <span className="top-updated-time">{dateTimeText}</span>
+        {relText && (
+          <>
+            <span className="top-updated-sep" aria-hidden="true">
+              {' '}
+              ·{' '}
+            </span>
+            <span className="top-updated-rel">{relText}</span>
+          </>
+        )}
+      </>
+    ) : (
+      'Connecting…'
+    );
 
   return (
     <>
@@ -117,13 +136,7 @@ export function TopBar({
             title={tooltip}
             aria-live="polite"
           >
-            {lastUpdatedAt ? (
-              <>
-                <span className="top-updated-label">Updated:</span> {updatedText}
-              </>
-            ) : (
-              updatedText
-            )}
+            {renderUpdatedContent()}
           </span>
           <button
             type="button"
@@ -142,14 +155,7 @@ export function TopBar({
         title={tooltip}
         aria-live="polite"
       >
-        {lastUpdatedAt ? (
-          <>
-            <span className="top-updated-label">Updated:&nbsp;</span>
-            <span>{updatedText}</span>
-          </>
-        ) : (
-          updatedText
-        )}
+        {renderUpdatedContent()}
       </div>
     </>
   );
