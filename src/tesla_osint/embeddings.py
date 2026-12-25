@@ -93,7 +93,7 @@ def compute_metrics(
 def compute_threshold_sweep(
     y_true: Sequence[int],
     y_scores: Sequence[float],
-    thresholds: Sequence[float] = (0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50),
+    thresholds: Sequence[float] = (0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50),
 ) -> tuple[list[dict[str, Any]], float]:
     """Evaluate gating thresholds on held-out samples and pick the highest threshold with recall >= 0.95."""
     yt = np.asarray(y_true, dtype=np.int32)
@@ -182,8 +182,11 @@ def train_embedding_classifier(
     exclude_labels: Sequence[str] = ("unidentifiable",),
     extra_train_records: Sequence[dict[str, Any]] = (),
     seed: int = 42,
+    c_reg: float = 10.0,
+    calibrate: bool = False,
+    refit_all: bool = False,
 ) -> dict[str, Any]:
-    """Train a balanced, Platt-calibrated LogisticRegression head on frozen embeddings."""
+    """Train a balanced LogisticRegression head on frozen embeddings."""
     import joblib
     from sklearn.calibration import CalibratedClassifierCV
     from sklearn.linear_model import LogisticRegression
@@ -219,20 +222,25 @@ def train_embedding_classifier(
         x = backbone.encode_paths(paths)
         return x, y
 
+    def _make_clf(y_fit: np.ndarray) -> Any:
+        base_clf = LogisticRegression(
+            class_weight="balanced",
+            C=c_reg,
+            max_iter=1000,
+            random_state=seed,
+        )
+        if calibrate and len(np.unique(y_fit)) >= 2 and np.bincount(y_fit).min() >= 3:
+            return CalibratedClassifierCV(base_clf, method="sigmoid", cv=3)
+        return base_clf
+
     x_train, y_train = _xy(train_recs)
-    base_clf = LogisticRegression(
-        class_weight="balanced",
-        max_iter=1000,
-        random_state=seed,
-    )
-    if len(np.unique(y_train)) >= 2 and np.bincount(y_train).min() >= 3:
-        clf: Any = CalibratedClassifierCV(base_clf, method="sigmoid", cv=3)
-    else:
-        clf = base_clf
+    clf = _make_clf(y_train)
     clf.fit(x_train, y_train)
 
     metrics_out: dict[str, Any] = {
         "backbone": backbone_name,
+        "c_reg": c_reg,
+        "calibrate": calibrate,
         "train_size": len(train_recs),
         "extra_train_size": len(extra_valid),
         "excluded_count": len(records) - len(filtered),
@@ -242,18 +250,24 @@ def train_embedding_classifier(
 
     heldout_y: list[int] = []
     heldout_probs: list[float] = []
+    x_parts = [x_train]
+    y_parts = [y_train]
     if val_recs:
         x_val, y_val = _xy(val_recs)
         val_probs = clf.predict_proba(x_val)[:, 1]
         metrics_out["val"] = asdict(compute_metrics(y_val.tolist(), val_probs.tolist()))
         heldout_y.extend(y_val.tolist())
         heldout_probs.extend(val_probs.tolist())
+        x_parts.append(x_val)
+        y_parts.append(y_val)
     if test_recs:
         x_test, y_test = _xy(test_recs)
         test_probs = clf.predict_proba(x_test)[:, 1]
         metrics_out["test"] = asdict(compute_metrics(y_test.tolist(), test_probs.tolist()))
         heldout_y.extend(y_test.tolist())
         heldout_probs.extend(test_probs.tolist())
+        x_parts.append(x_test)
+        y_parts.append(y_test)
 
     recommended_gate_threshold = 0.20
     if heldout_y:
@@ -261,6 +275,14 @@ def train_embedding_classifier(
         sweep, recommended_gate_threshold = compute_threshold_sweep(heldout_y, heldout_probs)
         metrics_out["threshold_sweep"] = sweep
     metrics_out["recommended_gate_threshold"] = recommended_gate_threshold
+
+    if refit_all:
+        x_all = np.vstack(x_parts)
+        y_all = np.concatenate(y_parts)
+        clf = _make_clf(y_all)
+        clf.fit(x_all, y_all)
+        metrics_out["refit_all"] = True
+        metrics_out["final_train_size"] = int(y_all.size)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(

@@ -96,7 +96,7 @@ export function HelpModal({ summary, onClose }: HelpModalProps) {
               <span className="help-spec-label">Coverage</span>
               <span className="help-spec-value">{formatNumber(catalogCams)} cams</span>
               <span className="help-spec-sub">
-                {formatNumber(activeCams)} active · ~5–9 min sweep
+                {formatNumber(activeCams)} active · ~5 min full sweep
               </span>
             </div>
             <div className="help-spec-card">
@@ -175,13 +175,14 @@ export function HelpModal({ summary, onClose }: HelpModalProps) {
                 <ul className="help-bullets">
                   <li>
                     <strong>CPU lookalike pruning:</strong> Frozen DINOv2 embeddings paired with a
-                    calibrated logistic regression head trained on human-labeled Austin CCTV
-                    positives and hard negatives.
+                    class-balanced logistic regression head (<code>stage2_dinov2_v3.joblib</code>,
+                    trained on 242 human-labeled Austin CCTV crops + 10 night seeds,{' '}
+                    <code>PR-AUC 0.94</code>).
                   </li>
                   <li>
                     <strong>VLM gating:</strong> Filters clear lookalikes below{' '}
-                    <code>{stage2MinScore.toFixed(2)}</code> before calling Gemini, reducing VLM
-                    volume while maintaining near-100% recall.
+                    <code>{stage2MinScore.toFixed(2)}</code> before calling Gemini (<code>95%</code>{' '}
+                    camera-disjoint recall, <code>66%</code> hard-negative filter rate).
                   </li>
                 </ul>
               </div>

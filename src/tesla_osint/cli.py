@@ -639,7 +639,7 @@ def daemon_cmd(
     startup_verify_burst: int = typer.Option(150, "--startup-verify-burst", min=0, max=300),
     review_every_cycles: int = typer.Option(6, "--review-every-cycles", min=0),
     review_limit: int = typer.Option(80, "--review-limit", min=10),
-    retention_every_cycles: int = typer.Option(12, "--retention-every-cycles", min=1),
+    retention_every_cycles: int = typer.Option(3, "--retention-every-cycles", min=1),
     pipelined: bool = typer.Option(True, "--pipelined/--no-pipelined"),
     exemplar_dir: Path | None = typer.Option(None, "--exemplar-dir"),
     max_cycles: int = typer.Option(0, "--max-cycles", min=0),
@@ -937,6 +937,7 @@ def daemon_cmd(
                     store,
                     retention_hours=raw_retention_hours,
                     downsample_rate=raw_downsample_rate,
+                    batch_limit=1200,
                 )
                 cand_retention = sweep_candidate_assets(
                     settings,
@@ -944,6 +945,7 @@ def daemon_cmd(
                     min_heuristic=verify_min_heuristic,
                     min_embedding=active_min_embedding,
                     min_crop_dim=settings.confirm_min_crop_dim,
+                    batch_limit=1200,
                 )
                 ret_summary.update(cand_retention)
 

@@ -55,9 +55,9 @@ docker run -d \
   --verify \
   --verify-min-heuristic 0.32 \
   --verify-min-embedding 0.35 \
-  --stage2-gcs-object models/stage2_dinov2_v2.joblib \
+  --stage2-gcs-object models/stage2_dinov2_v3.joblib \
   --pipelined \
   --startup-verify-burst 150 \
   --max-verify 50 \
   --review-every-cycles 0 \
-  --retention-every-cycles 12
+  --retention-every-cycles 3
