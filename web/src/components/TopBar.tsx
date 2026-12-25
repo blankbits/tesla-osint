@@ -85,7 +85,7 @@ export function TopBar({
               <path
                 d="M2 3.5h3.5v3H2v-3Zm8.5 0H14v3h-3.5v-3Zm0 6H14v3h-3.5v-3ZM5.5 5H8c1 0 1 6 2.5 6M5.5 5h5"
                 stroke="currentColor"
-                strokeWidth="1.4"
+                strokeWidth="1.65"
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
@@ -103,7 +103,7 @@ export function TopBar({
               <path
                 d="M8 1.8a4.2 4.2 0 0 0-4.2 4.2c0 3 4.2 8.2 4.2 8.2s4.2-5.2 4.2-8.2A4.2 4.2 0 0 0 8 1.8Zm0 5.7a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3Z"
                 stroke="currentColor"
-                strokeWidth="1.5"
+                strokeWidth="1.7"
                 strokeLinejoin="round"
               />
             </svg>
