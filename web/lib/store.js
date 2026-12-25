@@ -792,7 +792,7 @@ export function getSummary() {
       SELECT
         SUM(CASE WHEN vlm_verdict = 'confirmed_cybercab' THEN 1 ELSE 0 END) AS confirmed_count,
         SUM(CASE WHEN vlm_verdict = 'possible_needs_review' THEN 1 ELSE 0 END) AS review_count,
-        COUNT(DISTINCT camera_id) AS distinct_cameras,
+        COUNT(DISTINCT CASE WHEN vlm_verdict = 'confirmed_cybercab' THEN camera_id END) AS distinct_cameras,
         COUNT(DISTINCT frame_id) AS distinct_frames,
         AVG(CASE WHEN vlm_verdict = 'confirmed_cybercab' THEN vlm_confidence END) AS avg_vlm,
         AVG(CASE WHEN vlm_verdict = 'confirmed_cybercab' THEN heuristic_score END) AS avg_heuristic,
