@@ -241,6 +241,7 @@ export function RawDataTab({
       {/* Interactive Sankey Pipeline Visualization */}
       <PipelineSankey
         flow={timeSelection ? (filteredFlow ?? summary?.pipelineFlow) : summary?.pipelineFlow}
+        frames={summary?.frames}
         models={summary?.models}
         detShort={detShort}
         vlmShort={vlmShort}

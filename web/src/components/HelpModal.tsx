@@ -23,9 +23,9 @@ export function HelpModal({ summary, onClose }: HelpModalProps) {
   const detShort = abbreviateModel(detFull);
   const imgSz = models?.detectorImgSz ?? 960;
   const detConf = models?.detectorConf ?? 0.25;
-  const embFull = models?.embeddingModel || 'stage2_dinov2_v2.joblib';
+  const embFull = models?.embeddingModel || 'stage2_dinov2_v3.joblib';
   const stage2MinScore = summary?.pipelineFlow?.stage2MinScore ?? 0.35;
-  const exemplars = models?.exemplarsUsed ?? 7;
+  const exemplars = models?.exemplarsUsed ?? 10;
   const catalogCams = summary?.frames.catalogCameras ?? 826;
   const activeCams = summary?.frames.distinctCameras ?? 614;
 
@@ -128,15 +128,19 @@ export function HelpModal({ summary, onClose }: HelpModalProps) {
                 </div>
                 <ul className="help-bullets">
                   <li>
-                    <strong>Rate-limited polling:</strong> Capped at{' '}
-                    <code>≤ 750 req / 5 min</code> (below Austin&apos;s 1,000 limit) using{' '}
+                    <strong>Rate-limited polling:</strong> Pipelined <code>ready_at</code> queue
+                    capped at <code>≤ 750 req / 5 min</code> (below Austin&apos;s 1,000 limit) using{' '}
                     <code>ETag</code>/<code>Expires</code> caching, a <code>240s</code> per-camera
-                    floor, <code>429</code>/<code>5xx</code> circuit breakers, and 60-min backoff
-                    for offline feeds.
+                    floor, <code>429</code>/<code>5xx</code> circuit breakers, <code>60-min</code>{' '}
+                    offline placeholder backoff, jittered <code>~60-min</code> stale-feed backoff
+                    (after <code>6</code> unchanged frames), and SHA-256 frozen-frame dedup.
                   </li>
                   <li>
-                    <strong>Local-only raw frames:</strong> Retained 24h on the VM (then 2%
-                    downsampled); never uploaded raw to public cloud storage.
+                    <strong>Local-only retention:</strong> Raw frames stay local for{' '}
+                    <code>24h</code> on the VM (protected hit frames archived privately;{' '}
+                    <code>2%</code> of other frames sampled, <code>98%</code> pruned with an{' '}
+                    <code>85%</code> disk high-water guard), and rejected/below-gate crops are
+                    pruned locally after <code>48h</code>.
                   </li>
                 </ul>
               </div>
@@ -150,10 +154,12 @@ export function HelpModal({ summary, onClose }: HelpModalProps) {
                 </div>
                 <ul className="help-bullets">
                   <li>
-                    <strong>Vehicle crops:</strong> Runs <code>{detFull}</code> at{' '}
-                    <code>{imgSz}px</code> (<code>conf ≥ {detConf}</code>) on cars and trucks (
-                    <code>≥ 32px</code>), saving a 25%-padded crop and <code>1280px</code>{' '}
-                    Set-of-Mark intersection frame.
+                    <strong>Vehicle crops:</strong> Runs <code>{detFull}</code> (OpenVINO CPU) at{' '}
+                    <code>{imgSz}px</code> (<code>conf ≥ {detConf}</code>) on passenger cars (
+                    <code>COCO car</code>, <code>≥ 32px</code>). Saves a 25%-padded crop for{' '}
+                    <code>≥ 0.18</code> hits (plus a <code>2%</code> negative sample), and lazily
+                    generates a <code>1280px</code> Set-of-Mark intersection frame only for
+                    VLM-eligible crops (<code>≥ 0.32</code>, <code>≥ 56px</code>).
                   </li>
                   <li>
                     <strong>Color &amp; lighting filter:</strong> Scores champagne-gold HSV / CIE{' '}
@@ -175,9 +181,9 @@ export function HelpModal({ summary, onClose }: HelpModalProps) {
                 <ul className="help-bullets">
                   <li>
                     <strong>CPU lookalike pruning:</strong> Frozen DINOv2 embeddings paired with a
-                    class-balanced logistic regression head (<code>stage2_dinov2_v3.joblib</code>,
-                    trained on 242 human-labeled Austin CCTV crops + 10 night seeds,{' '}
-                    <code>PR-AUC 0.94</code>).
+                    class-balanced logistic regression head (<code>{embFull}</code>,{' '}
+                    <code>C=10</code>, trained on camera-grouped splits of 242 human-labeled Austin
+                    CCTV crops + 10 night seeds, <code>PR-AUC 0.94</code>).
                   </li>
                   <li>
                     <strong>VLM gating:</strong> Filters clear lookalikes below{' '}
@@ -198,15 +204,16 @@ export function HelpModal({ summary, onClose }: HelpModalProps) {
                 <ul className="help-bullets">
                   <li>
                     <strong>Primary screen:</strong> Evaluates crop + intersection context at{' '}
-                    <code>temp = 0.0</code> against <strong>{exemplars} plate-blurred</strong>{' '}
-                    Austin CCTV few-shot exemplars.
+                    <code>temp = 0.0</code> with Vertex AI context caching against{' '}
+                    <strong>{exemplars} plate-blurred</strong> Austin CCTV few-shot exemplars,
+                    returning structured cues and localized <code>plate_boxes</code> for redaction.
                   </li>
                   <li>
                     <strong>Adversarial confirmation:</strong> Positives escalate to{' '}
                     <code>gemini-3.8-flash</code> to reject lookalikes (Model Y Juniper, Model 3,
-                    Cybertruck, Waymo, Prius/Ioniq 6). Confirmation requires{' '}
-                    <code>≥ 95%</code> day / <code>≥ 98%</code> night confidence and unoccluded
-                    framing.
+                    Cybertruck, Waymo, Prius/Ioniq 6). Confirmation requires <code>≥ 56px</code>,
+                    clear/unoccluded framing, and <code>≥ 95%</code> day / <code>≥ 98%</code> night
+                    confidence; failures automatically demote to Human Review.
                   </li>
                 </ul>
               </div>
@@ -223,8 +230,9 @@ export function HelpModal({ summary, onClose }: HelpModalProps) {
                   </li>
                   <li>
                     <strong>Redacted public media:</strong> Raw frame and seed routes return{' '}
-                    <code>403</code>. Public images are restricted to confirmed Cybercabs with
-                    automatic server-side plate-region and bystander blurring.
+                    <code>403</code>. Public images are restricted to confirmed or human-verified
+                    Cybercabs with automatic server-side VLM-localized plate-box and bystander
+                    blurring.
                   </li>
                 </ul>
               </div>

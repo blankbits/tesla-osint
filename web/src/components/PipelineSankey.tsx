@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { PipelineFlowSummary, SummaryPayload } from '../types/osint';
 import { formatNumber, formatPct } from '../utils/format';
 
@@ -16,6 +16,7 @@ type StageNumber = 1 | 2 | 3 | 4;
 
 interface PipelineSankeyProps {
   flow: PipelineFlowSummary | undefined;
+  frames?: SummaryPayload['frames'];
   models?: SummaryPayload['models'];
   detShort: string;
   vlmShort: string;
@@ -100,6 +101,7 @@ function makeRibbonPath(l: LinkGeom): string {
 
 export function PipelineSankey({
   flow,
+  frames,
   models,
   detShort,
   vlmShort,
@@ -402,7 +404,7 @@ export function PipelineSankey({
         stage: 3,
         x: colX[2] + BAR_W / 2,
         title: 'STAGE 3',
-        sub: `VLM Screening · ${vlmShort}`,
+        sub: `DINOv2 + VLM · ${vlmShort}`,
       },
       {
         stage: 4,
@@ -420,9 +422,11 @@ export function PipelineSankey({
 
   const detFull = models?.detector || 'yolo11n.pt';
   const heurFull = models?.heuristic || 'hsv-lab-gold-v1';
-  const embFull = models?.embeddingModel || 'stage2_dinov2_v1.joblib';
+  const embFull = models?.embeddingModel || 'stage2_dinov2_v3.joblib';
   const vlmFull = models?.vlmModel || 'gemini-3.5-flash-lite';
-  const exemplars = models?.exemplarsUsed ?? 7;
+  const exemplars = models?.exemplarsUsed ?? 10;
+  const monitoredCams = frames?.monitoredCameras ?? 825;
+  const stage2Min = flow?.stage2MinScore ?? 0.35;
 
   const stageDetails: Record<
     StageNumber,
@@ -430,12 +434,12 @@ export function PipelineSankey({
       title: string;
       models: { label: string; id: string }[];
       stats: { label: string; value: string }[];
-      bullets: string[];
+      bullets: { key: string; content: ReactNode }[];
     }
   > = {
     1: {
       title: 'Vehicle Detection',
-      models: [{ label: detShort, id: detFull }],
+      models: [{ label: detShort, id: `${detFull} · OpenVINO CPU` }],
       stats: flow
         ? [
             { label: 'Frames Polled', value: formatNumber(flow.framesPolled) },
@@ -447,9 +451,43 @@ export function PipelineSankey({
           ]
         : [],
       bullets: [
-        `Polls up to 825 austin_metro City of Austin — Austin Transportation & Public Works CCTV cameras (b4k4-adkb), with 60-min placeholder backoff, 240s restart poll-interval guard, and SHA-256 frozen-frame dedup.`,
-        `Runs ${detShort} (${detFull}) at ${models?.detectorImgSz ?? 960}px with confidence ≥ ${models?.detectorConf ?? 0.25} on COCO car and truck classes.`,
-        `Discards tiny bounding boxes under 32px wide/tall and extracts a 25%-padded vehicle crop plus a 1280px Set-of-Mark (SoM) intersection context image.`,
+        {
+          key: 'polling',
+          content: (
+            <>
+              <strong>Polite camera polling:</strong> Monitors up to{' '}
+              <code>{formatNumber(monitoredCams)}</code> <code>austin_metro</code> City of Austin
+              — Transportation &amp; Public Works CCTV cameras (<code>b4k4-adkb</code>) via a
+              pipelined <code>ready_at</code> queue (<code>≤ 750 req / 5 min</code>,{' '}
+              <code>2.5 req/s</code>, <code>240s</code> per-camera floor, <code>ETag</code>/
+              <code>Expires</code> caching, <code>429</code>/<code>5xx</code> circuit breakers,{' '}
+              <code>60-min</code> placeholder and jittered stale-feed backoff after <code>6</code>{' '}
+              unchanged frames, and SHA-256 frozen-frame dedup).
+            </>
+          ),
+        },
+        {
+          key: 'detection',
+          content: (
+            <>
+              <strong>Passenger car detection:</strong> Runs {detShort} (<code>{detFull}</code> via
+              OpenVINO on CPU) at <code>{models?.detectorImgSz ?? 960}px</code> with confidence{' '}
+              <code>≥ {models?.detectorConf ?? 0.25}</code> on COCO <code>car</code> detections
+              only (trucks excluded).
+            </>
+          ),
+        },
+        {
+          key: 'crops',
+          content: (
+            <>
+              <strong>Crops &amp; lazy context:</strong> Discards boxes <code>&lt; 32px</code>{' '}
+              wide/tall, saves a <code>25%</code>-padded vehicle crop, and lazily renders a{' '}
+              <code>1280px</code> Set-of-Mark (SoM) intersection frame only for VLM-eligible crops
+              (<code>heuristic ≥ 0.32</code> and <code>≥ 56px</code>).
+            </>
+          ),
+        },
       ],
     },
     2: {
@@ -466,33 +504,102 @@ export function PipelineSankey({
           ]
         : [],
       bullets: [
-        `Applies vectorized sRGB → HSV and approximate CIE L*a*b* color scoring inside the inner vehicle bounding box to catch Cybercab metallic champagne-gold paint.`,
-        `Daytime penalizes oversaturated yellow buses/taxis and checks aspect ratio; nighttime boosts horizontal front/rear lightbar and red tail-glow cues.`,
-        `Saves crops scoring ≥ 0.18 (plus a 2% random negative sample for calibration). Only crops scoring ≥ 0.32 enter the Stage 3 screening queue.`,
+        {
+          key: 'color',
+          content: (
+            <>
+              <strong>Metallic gold scoring:</strong> Applies vectorized sRGB → HSV and approximate
+              CIE <code>L*a*b*</code> scoring inside the inner vehicle body (<code>22–85%</code>{' '}
+              height, <code>15–85%</code> width) to match Cybercab metallic champagne-gold paint.
+            </>
+          ),
+        },
+        {
+          key: 'weighting',
+          content: (
+            <>
+              <strong>Day vs. night weighting:</strong> Daytime weights gold tone (<code>76%</code>
+              ), compact coupe aspect ratio (<code>14%</code>), and lightbar contrast (
+              <code>10%</code>) while penalizing oversaturated yellow buses/construction vehicles;
+              nighttime lowers the dark-gold floor (<code>40%</code>) and boosts aspect (
+              <code>20%</code>), horizontal lightbar (<code>28%</code>), and red tail-glow (
+              <code>12%</code>) cues.
+            </>
+          ),
+        },
+        {
+          key: 'gates',
+          content: (
+            <>
+              <strong>Save &amp; queue gates:</strong> Saves crops scoring <code>≥ 0.18</code>{' '}
+              (plus a deterministic <code>2%</code> random negative sample for calibration). Only
+              crops meeting both <code>heuristic ≥ 0.32</code> and <code>≥ 56px</code> enter Stage
+              3; smaller or lower-scoring crops remain in Below Gate.
+            </>
+          ),
+        },
       ],
     },
     3: {
-      title: 'Vision-Language Screening',
+      title: 'DINOv2 + VLM Screening',
       models: [
+        { label: 'DINOv2 Stage-2', id: embFull },
         { label: vlmShort, id: vlmFull },
-        { label: 'DINOv2 (optional)', id: embFull },
+        { label: 'Gemini 3.8', id: 'gemini-3.8-flash' },
       ],
       stats: flow
         ? [
             { label: 'VLM Screened', value: formatNumber(flow.vlmScreened) },
-            { label: 'Queued ≥ 0.32', value: formatNumber(flow.queuedForVlm) },
+            { label: 'Queued', value: formatNumber(flow.queuedForVlm) },
             { label: 'DINOv2 Filtered', value: formatNumber(flow.stage2Filtered ?? 0) },
             { label: 'Below Gate', value: formatNumber(flow.belowVlmGate) },
           ]
         : [],
       bullets: [
-        `Applies DINOv2 Stage-2 classifier (${embFull}) on CPU to filter lookalikes below ${(flow?.stage2MinScore ?? 0.35).toFixed(2)} before calling Gemini.`,
-        `Prioritizes the highest-scoring Stage-2-cleared crops (heuristic ≥ 0.32, ≥ 56px) each cycle for dual-image review using ${vlmShort} (${vlmFull}) at temperature 0.0, escalating positives to gemini-3.8-flash adversarial confirmation.`,
-        `Sends both the tight vehicle crop and full intersection Set-of-Mark frame alongside ${exemplars} plate-blurred Austin CCTV few-shot exemplars (daytime/nighttime positives + hard negatives).`,
+        {
+          key: 'dinov2',
+          content: (
+            <>
+              <strong>Active DINOv2 CPU gate:</strong> Scores eligible crops (
+              <code>heuristic ≥ 0.32</code>, <code>≥ 56px</code>) with frozen{' '}
+              <code>facebook/dinov2-small</code> embeddings + a class-balanced logistic regression
+              head (<code>{embFull}</code>, <code>C=10</code>, <code>PR-AUC 0.94</code>), filtering
+              lookalikes below <code>{stage2Min.toFixed(2)}</code> on CPU before calling Gemini (
+              <code>95%</code> camera-disjoint recall, <code>66%</code> hard-negative filter rate).
+            </>
+          ),
+        },
+        {
+          key: 'screener',
+          content: (
+            <>
+              <strong>Primary dual-image screen:</strong> Evaluates up to <code>50</code>{' '}
+              top-ranked cleared crops/cycle (<code>150</code> startup burst) using {vlmShort} (
+              <code>{vlmFull}</code>) at <code>temp = 0.0</code> with Vertex AI context caching,
+              passing both the padded crop and <code>1280px</code> SoM intersection frame alongside{' '}
+              <code>{exemplars}</code> plate-blurred Austin CCTV few-shot exemplars and outputting
+              structured cues plus <code>plate_boxes</code>.
+            </>
+          ),
+        },
+        {
+          key: 'escalation',
+          content: (
+            <>
+              <strong>Confirmation gate &amp; adversarial second pass:</strong> Every{' '}
+              <code>confirmed_cybercab</code> must be <code>≥ 56px</code>, neither{' '}
+              <code>blurry</code> nor <code>occluded</code>, and meet <code>≥ 95%</code> daytime /{' '}
+              <code>≥ 98%</code> nighttime (or glare) confidence, then pass hostile{' '}
+              <code>gemini-3.8-flash</code> adversarial review (retaining{' '}
+              <code>min(screener, escalate)</code> confidence). Hits failing any check or escalation
+              call are automatically demoted to Human Review.
+            </>
+          ),
+        },
       ],
     },
     4: {
-      title: 'Verdicts & Human Audit',
+      title: 'Verdicts, Human Audit & Privacy',
       models: [{ label: 'Human Labels', id: 'labels/*.json' }],
       stats: flow
         ? [
@@ -503,9 +610,52 @@ export function PipelineSankey({
           ]
         : [],
       bullets: [
-        `True Positives: confirmed Cybercabs backed by clear visual cues (gold finish, two-seat coupe profile, solid aero wheels, no side mirrors/LiDAR dome).`,
-        `Human Review: uncertain borderline cases routed for manual inspection rather than auto-accepted or dropped.`,
-        `Unidentifiable & Rejected: separated when motion blur/occlusion blocks verification, or when the vehicle matches another model. Manual ground-truth labels (H: CYBERCAB, H: NEGATIVE, H: UNIDENT) audit precision and calibrate future thresholds.`,
+        {
+          key: 'positives',
+          content: (
+            <>
+              <strong>True Positives:</strong> Sightings that cleared both {vlmShort} and{' '}
+              <code>gemini-3.8-flash</code> adversarial review plus the strict confirmation gate (
+              <code>≥ 56px</code>, clear/unoccluded, <code>≥ 95%</code> day / <code>≥ 98%</code>{' '}
+              night).
+            </>
+          ),
+        },
+        {
+          key: 'review',
+          content: (
+            <>
+              <strong>Human Review:</strong> Combines borderline VLM verdicts with{' '}
+              <code>confirmed_cybercab</code> candidates automatically demoted by the confirmation
+              gate (sub-threshold confidence, blur/occlusion, <code>&lt; 56px</code>, or escalation
+              error).
+            </>
+          ),
+        },
+        {
+          key: 'audit',
+          content: (
+            <>
+              <strong>Unidentifiable, Rejected &amp; Human Labels:</strong> Separates degraded
+              frames (<code>unidentifiable</code>) from confirmed non-Cybercabs (
+              <code>not_cybercab</code>). Ground-truth labels synced from GCS (
+              <code>H: CYBERCAB</code>, <code>H: NEGATIVE</code>—merging legacy{' '}
+              <code>tesla_other</code>/<code>waymo</code>—and <code>H: UNIDENT</code>) audit
+              precision and retrain the Stage-2 DINOv2 classifier.
+            </>
+          ),
+        },
+        {
+          key: 'privacy',
+          content: (
+            <>
+              <strong>Public media redaction:</strong> Public endpoints serve only VLM-confirmed or
+              human-verified Cybercab crops/context frames (other crops, raw frames, and seeds
+              return <code>403</code>), with automatic server-side blurring of VLM-localized{' '}
+              <code>plate_boxes</code> and bystanders.
+            </>
+          ),
+        },
       ],
     },
   };
@@ -811,7 +961,7 @@ export function PipelineSankey({
                 </button>
               </div>
 
-              <div className="modal-body">
+              <div className="modal-body modal-body-scroll">
                 <div className="seg-group" role="tablist" aria-label="Pipeline stages">
                   {([1, 2, 3, 4] as StageNumber[]).map((st) => (
                     <button
@@ -848,7 +998,7 @@ export function PipelineSankey({
 
                 <ul className="stage-bullets">
                   {detail.bullets.map((b) => (
-                    <li key={b}>{b}</li>
+                    <li key={b.key}>{b.content}</li>
                   ))}
                 </ul>
               </div>
