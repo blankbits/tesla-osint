@@ -656,7 +656,7 @@ export function MapTab({
             onChange={(e) => handleCameraSelect(e.target.value)}
             aria-label="Filter by camera"
           >
-            <option value="">Camera: All ({data?.cameras.length ?? 0})</option>
+            <option value="">Camera: All</option>
             {(data?.cameras ?? []).map((cam) => (
               <option key={cam.cameraId} value={cam.cameraId}>
                 CAM {cam.cameraId} ({cam.hitCount}×) · {cam.locationName}

@@ -99,7 +99,6 @@ export default function App() {
       <TopBar
         activeTab={activeTab}
         onTabChange={selectTab}
-        summary={summary}
         onOpenHelp={() => setHelpOpen(true)}
       />
 

@@ -1,29 +1,16 @@
-import type { SummaryPayload } from '../types/osint';
-import { formatNumber } from '../utils/format';
-
 export type AppTab = 'pipeline' | 'map';
 
 interface TopBarProps {
   activeTab: AppTab;
   onTabChange: (tab: AppTab) => void;
-  summary: SummaryPayload | null;
   onOpenHelp: () => void;
-}
-
-function formatCompact(n: number): string {
-  if (n >= 10_000) return `${(n / 1000).toFixed(1)}k`;
-  return formatNumber(n);
 }
 
 export function TopBar({
   activeTab,
   onTabChange,
-  summary,
   onOpenHelp,
 }: TopBarProps) {
-  const confirmedCount = summary ? summary.confirmedStats.confirmedCount : null;
-  const hitCamCount = summary ? summary.confirmedStats.distinctCamerasWithHits : null;
-
   return (
     <header className="top-bar">
       <div className="brand-group">
@@ -51,9 +38,6 @@ export function TopBar({
             />
           </svg>
           <span>Pipeline</span>
-          <span className="primary-tab-count">
-            {confirmedCount != null ? formatCompact(confirmedCount) : '—'}
-          </span>
         </button>
 
         <button
@@ -71,9 +55,6 @@ export function TopBar({
             />
           </svg>
           <span>Map</span>
-          <span className="primary-tab-count">
-            {hitCamCount != null ? formatNumber(hitCamCount) : '—'}
-          </span>
         </button>
       </nav>
 
