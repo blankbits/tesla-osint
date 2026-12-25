@@ -286,91 +286,97 @@ export function RawDataTab({
         onSelectionChange={handleTimeSelectionChange}
       />
 
-      {/* Active Filter Bar */}
-      <div className="panel toolbar-panel">
-        <div className="filter-group">
-          <select
-                className="control-select"
-                value={verdict}
-                onChange={(e) => {
-                  autoSelectFirstRef.current = true;
-                  setVerdict(e.target.value);
-                  setCandOffset(0);
-                }}
-                aria-label="Filter by pipeline outcome"
-              >
-                <option value="all">Outcome: All</option>
-                <option value="verified">{vlmShort} Screened</option>
-                <option value="confirmed_cybercab">True Positives</option>
-                <option value="possible_needs_review">Human Review</option>
-                <option value="unidentifiable">Unidentifiable</option>
-                <option value="not_cybercab">Rejected</option>
-                <option value="queued">Queued ≥ 0.32</option>
-                <option value="below_gate">Below Gate &lt; 0.32</option>
-              </select>
-
-              <select
-                className="control-select"
-                value={humanLabel}
-                onChange={(e) => {
-                  autoSelectFirstRef.current = true;
-                  setHumanLabel(e.target.value);
-                  setCandOffset(0);
-                }}
-                aria-label="Filter by human label"
-              >
-                <option value="all">Human: All</option>
-                <option value="any">Any Labeled</option>
-                <option value="tesla_cybercab">Cybercab</option>
-                <option value="hard_negative">Hard Negative</option>
-                <option value="unidentifiable">Unidentifiable</option>
-              </select>
-
-              <select
-                className="control-select"
-                value={minHeuristic}
-                onChange={(e) => {
-                  autoSelectFirstRef.current = true;
-                  setMinHeuristic(e.target.value);
-                  setCandOffset(0);
-                }}
-                aria-label="Minimum heuristic score"
-              >
-                <option value="0">Color: All</option>
-                <option value="0.32">Color: ≥ 0.32</option>
-                <option value="0.5">Color: ≥ 0.50</option>
-                <option value="0.75">Color: ≥ 0.75</option>
-              </select>
-
-              <select
-                className="control-select"
-                value={sort}
-                onChange={(e) => {
-                  autoSelectFirstRef.current = true;
-                  setSort(e.target.value);
-                  setCandOffset(0);
-                }}
-                aria-label="Sort candidates"
-              >
-                <option value="newest">Sort: Newest</option>
-                <option value="embedding_desc">Sort: DINOv2 ↓</option>
-                <option value="heuristic_desc">Sort: Color ↓</option>
-                <option value="vlm_desc">Sort: {vlmShort} ↓</option>
-                <option value="yolo_desc">Sort: {detShort} ↓</option>
-              </select>
-
-              <input
-                type="search"
-                className="search-input"
-                value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
-                placeholder="Search ID, street, rationale…"
-                aria-label="Search candidates"
-              />
+      {/* Event Log Header & Filter Controls */}
+      <div className="panel event-log-panel">
+        <div className="event-log-head">
+          <div className="event-log-title-group">
+            <span className="section-title">Event Log</span>
+            {activePeriodLabel && (
+              <span className="sankey-period-pill mono">{activePeriodLabel}</span>
+            )}
+          </div>
+          <span className="result-count">{formatNumber(candTotal)} candidates</span>
         </div>
 
-        <div className="filter-group">
-          <span className="result-count">{formatNumber(candTotal)} candidates</span>
+        <div className="event-log-filters">
+          <select
+            className="control-select"
+            value={verdict}
+            onChange={(e) => {
+              autoSelectFirstRef.current = true;
+              setVerdict(e.target.value);
+              setCandOffset(0);
+            }}
+            aria-label="Filter by pipeline outcome"
+          >
+            <option value="all">Outcome: All</option>
+            <option value="verified">{vlmShort} Screened</option>
+            <option value="confirmed_cybercab">True Positives</option>
+            <option value="possible_needs_review">Human Review</option>
+            <option value="unidentifiable">Unidentifiable</option>
+            <option value="not_cybercab">Rejected</option>
+            <option value="queued">Queued ≥ 0.32</option>
+            <option value="below_gate">Below Gate &lt; 0.32</option>
+          </select>
+
+          <select
+            className="control-select"
+            value={humanLabel}
+            onChange={(e) => {
+              autoSelectFirstRef.current = true;
+              setHumanLabel(e.target.value);
+              setCandOffset(0);
+            }}
+            aria-label="Filter by human label"
+          >
+            <option value="all">Human: All</option>
+            <option value="any">Any Labeled</option>
+            <option value="tesla_cybercab">Cybercab</option>
+            <option value="hard_negative">Hard Negative</option>
+            <option value="unidentifiable">Unidentifiable</option>
+          </select>
+
+          <select
+            className="control-select"
+            value={minHeuristic}
+            onChange={(e) => {
+              autoSelectFirstRef.current = true;
+              setMinHeuristic(e.target.value);
+              setCandOffset(0);
+            }}
+            aria-label="Minimum heuristic score"
+          >
+            <option value="0">Color: All</option>
+            <option value="0.32">Color: ≥ 0.32</option>
+            <option value="0.5">Color: ≥ 0.50</option>
+            <option value="0.75">Color: ≥ 0.75</option>
+          </select>
+
+          <select
+            className="control-select"
+            value={sort}
+            onChange={(e) => {
+              autoSelectFirstRef.current = true;
+              setSort(e.target.value);
+              setCandOffset(0);
+            }}
+            aria-label="Sort candidates"
+          >
+            <option value="newest">Sort: Newest</option>
+            <option value="embedding_desc">Sort: DINOv2 ↓</option>
+            <option value="heuristic_desc">Sort: Color ↓</option>
+            <option value="vlm_desc">Sort: {vlmShort} ↓</option>
+            <option value="yolo_desc">Sort: {detShort} ↓</option>
+          </select>
+
+          <input
+            type="search"
+            className="search-input"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            placeholder="Search ID, street, rationale…"
+            aria-label="Search candidates"
+          />
         </div>
       </div>
 
