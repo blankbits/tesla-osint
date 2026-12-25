@@ -226,3 +226,78 @@ def test_min_crop_dim_filters_small_crops(tmp_path: Path) -> None:
             limit=20, min_heuristic=0.32, unverified_only=True, min_crop_dim=56
         )
         assert [r["candidate_id"] for r in top] == ["ok_dim"]
+
+
+def test_score_unscored_candidates_skips_corrupt_jpeg(tmp_path: Path) -> None:
+    from tesla_osint.embeddings import score_unscored_candidates
+
+    corrupt_p = tmp_path / "corrupt.jpg"
+    corrupt_p.write_bytes(b"\xff\xd8\xfftruncated_garbage")
+    valid_p = _make_crop(tmp_path / "valid.jpg", (200, 175, 110))
+
+    class _FakeScorer:
+        model_path = tmp_path / "fake.joblib"
+
+        def score_paths(self, paths, batch_size=32):
+            assert list(paths) == [valid_p]
+            return [0.87]
+
+    db_path = tmp_path / "state.db"
+    with StateStore(db_path) as store:
+        store.insert_frame(
+            frame_id="f1",
+            camera_id="159",
+            captured_at=1000.0,
+            last_modified=None,
+            sha256="s1",
+            width=640,
+            height=480,
+            mean_luma=120.0,
+            is_daytime=True,
+            local_path=str(tmp_path / "f1.jpg"),
+        )
+        store.insert_candidate(
+            candidate_id="corrupt_c1",
+            frame_id="f1",
+            camera_id="159",
+            bbox=[0, 0, 80, 80],
+            crop_width=80,
+            crop_height=80,
+            yolo_conf=0.9,
+            heuristic_score=0.90,
+            heuristic_details={},
+            crop_path=str(corrupt_p),
+        )
+        store.insert_candidate(
+            candidate_id="valid_c1",
+            frame_id="f1",
+            camera_id="159",
+            bbox=[0, 0, 80, 80],
+            crop_width=80,
+            crop_height=80,
+            yolo_conf=0.9,
+            heuristic_score=0.60,
+            heuristic_details={},
+            crop_path=str(valid_p),
+        )
+        scored = score_unscored_candidates(
+            store,
+            tmp_path / "fake.joblib",
+            limit=10,
+            min_heuristic=0.32,
+            unverified_only=True,
+            min_crop_dim=56,
+            scorer=_FakeScorer(),  # type: ignore[arg-type]
+        )
+        assert scored == 1
+        assert not corrupt_p.exists()
+        c_row = store._conn.execute(
+            "SELECT embedding_score, vlm_verdict FROM candidates WHERE candidate_id='corrupt_c1'"
+        ).fetchone()
+        assert c_row["embedding_score"] == 0.0
+        assert c_row["vlm_verdict"] == "missing_asset"
+        v_row = store._conn.execute(
+            "SELECT embedding_score FROM candidates WHERE candidate_id='valid_c1'"
+        ).fetchone()
+        assert v_row["embedding_score"] == 0.87
+

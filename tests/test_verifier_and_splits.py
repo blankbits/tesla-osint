@@ -171,6 +171,49 @@ def test_missing_crop_marked_missing_asset(tmp_path: Path) -> None:
         assert store.get_top_candidates(limit=5, unverified_only=True) == []
 
 
+def test_corrupt_crop_marked_missing_asset(tmp_path: Path) -> None:
+    from tesla_osint.config import Settings
+    from tesla_osint.storage import StateStore
+    from tesla_osint.verifier import run_verification_batch
+
+    corrupt_crop = tmp_path / "corrupt_crop.jpg"
+    corrupt_crop.write_bytes(b"\xff\xd8\xffbad_jpeg_bytes")
+
+    settings = Settings(data_dir=tmp_path, gcs_bucket=None)
+    with StateStore(settings.db_path) as store:
+        store.insert_frame(
+            frame_id="f1",
+            camera_id="93",
+            captured_at=1700000000.0,
+            last_modified=None,
+            sha256="abc123",
+            width=1920,
+            height=1080,
+            mean_luma=120.0,
+            is_daytime=True,
+            local_path=str(tmp_path / "frame.jpg"),
+        )
+        store.insert_candidate(
+            candidate_id="corrupt_c1",
+            frame_id="f1",
+            camera_id="93",
+            bbox=[0, 0, 80, 80],
+            crop_width=80,
+            crop_height=80,
+            yolo_conf=0.8,
+            heuristic_score=0.5,
+            heuristic_details={},
+            crop_path=str(corrupt_crop),
+            context_path=str(tmp_path / "missing_ctx.jpg"),
+        )
+        results = run_verification_batch(settings, store, provider="gemini", limit=5)
+        assert results == [
+            {"candidate_id": "corrupt_c1", "verdict": "missing_asset", "confidence": 0.0}
+        ]
+        assert not corrupt_crop.exists()
+        assert store.get_top_candidates(limit=5, unverified_only=True) == []
+
+
 def test_real_exemplars_loaded_and_labeled() -> None:
     from tesla_osint.verifier import format_exemplar_label, load_exemplars
 

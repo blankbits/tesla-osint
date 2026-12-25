@@ -575,17 +575,25 @@ def run_verification_batch(
     if provider == "dry-run":
         return [verify_dry_run(cand) for cand in candidates]
 
+    from tesla_osint.embeddings import is_valid_image
+
     # Recover crops/context from GCS for candidates created by earlier stateless executions
     if settings.gcs_bucket:
         missing_items: list[tuple[str, Path]] = []
         for cand in candidates:
             cid = str(cand["candidate_id"])
             crop_p = Path(str(cand["crop_path"]))
-            if not crop_p.exists():
+            if not is_valid_image(crop_p):
+                if crop_p.exists():
+                    crop_p.unlink(missing_ok=True)
                 missing_items.append((f"crops/{cid}.jpg", crop_p))
             ctx_str = cand.get("context_path")
-            if ctx_str and not Path(str(ctx_str)).exists():
-                missing_items.append((f"context/{cid}.jpg", Path(str(ctx_str))))
+            if ctx_str:
+                ctx_p = Path(str(ctx_str))
+                if not is_valid_image(ctx_p):
+                    if ctx_p.exists():
+                        ctx_p.unlink(missing_ok=True)
+                    missing_items.append((f"context/{cid}.jpg", ctx_p))
         if missing_items:
             download_batch_if_configured(
                 settings.gcs_bucket,
@@ -597,8 +605,10 @@ def run_verification_batch(
     ready_candidates: list[dict[str, Any]] = []
     for cand in candidates:
         cid = str(cand["candidate_id"])
-        if not Path(str(cand["crop_path"])).exists():
-            payload = {"error": "crop_missing_in_local_and_gcs"}
+        crop_p = Path(str(cand["crop_path"]))
+        if not is_valid_image(crop_p):
+            crop_p.unlink(missing_ok=True)
+            payload = {"error": "crop_corrupt_or_missing"}
             store.update_candidate_vlm(
                 candidate_id=cid,
                 verdict="missing_asset",
@@ -607,6 +617,11 @@ def run_verification_batch(
             )
             results.append({"candidate_id": cid, "verdict": "missing_asset", "confidence": 0.0})
         else:
+            ctx_str = cand.get("context_path")
+            if ctx_str:
+                ctx_p = Path(str(ctx_str))
+                if ctx_p.exists() and not is_valid_image(ctx_p):
+                    ctx_p.unlink(missing_ok=True)
             ready_candidates.append(cand)
 
     if not ready_candidates:

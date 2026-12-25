@@ -335,6 +335,18 @@ class Stage2Scorer:
         return [round(float(p), 4) for p in probs]
 
 
+def is_valid_image(path: Path) -> bool:
+    """Return True if path exists, is non-empty, and decodes cleanly with Pillow."""
+    try:
+        if not path.exists() or path.stat().st_size == 0:
+            return False
+        with Image.open(path) as im:
+            im.load()
+        return True
+    except Exception:
+        return False
+
+
 def score_unscored_candidates(
     store: Any,
     model_path: Path,
@@ -361,16 +373,33 @@ def score_unscored_candidates(
     if gcs_bucket:
         from tesla_osint.storage import download_batch_if_configured
 
-        missing = [
-            (f"crops/{r['candidate_id']}.jpg", Path(str(r["crop_path"])))
-            for r in rows
-            if not Path(str(r["crop_path"])).exists()
-        ]
+        missing: list[tuple[str, Path]] = []
+        for r in rows:
+            crop_p = Path(str(r["crop_path"]))
+            if not is_valid_image(crop_p):
+                if crop_p.exists():
+                    crop_p.unlink(missing_ok=True)
+                missing.append((f"crops/{r['candidate_id']}.jpg", crop_p))
         if missing:
             download_batch_if_configured(gcs_bucket, missing, max_workers=max_workers)
 
-    valid = [(str(r["candidate_id"]), Path(str(r["crop_path"]))) for r in rows]
-    valid = [(cid, p) for cid, p in valid if p.exists()]
+    valid: list[tuple[str, Path]] = []
+    for r in rows:
+        cid = str(r["candidate_id"])
+        crop_p = Path(str(r["crop_path"]))
+        if is_valid_image(crop_p):
+            valid.append((cid, crop_p))
+        else:
+            crop_p.unlink(missing_ok=True)
+            store.update_candidate_embedding_score(cid, 0.0)
+            if hasattr(store, "update_candidate_vlm"):
+                store.update_candidate_vlm(
+                    candidate_id=cid,
+                    verdict="missing_asset",
+                    confidence=0.0,
+                    payload={"error": "crop_corrupt_or_missing"},
+                )
+
     if not valid:
         return 0
     active_scorer = scorer or Stage2Scorer(model_path)
