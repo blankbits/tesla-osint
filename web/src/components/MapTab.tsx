@@ -24,6 +24,7 @@ const WINDOW_LABELS: Record<string, string> = {
   '1': 'Last 1h',
   '3': 'Last 3h',
   '24': 'Last 24h',
+  '168': 'Last Week',
 };
 
 interface MapTabProps {
@@ -564,10 +565,11 @@ export function MapTab({
             }}
             aria-label="Time window"
           >
-            <option value="0">Window: All Time</option>
+            <option value="0">Time Window: All</option>
             <option value="1">Last 1h</option>
             <option value="3">Last 3h</option>
             <option value="24">Last 24h</option>
+            <option value="168">Last Week</option>
           </select>
 
           <button
