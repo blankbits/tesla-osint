@@ -89,18 +89,24 @@ export function RawDataTab({
   }, [granularity, refreshTick, latestFrameIso]);
 
   const { activeStartTs, activeEndTs, activePeriodLabel } = useMemo(() => {
-    if (!timelineData || !timeSelection || timelineData.buckets.length === 0) {
+    if (
+      !timelineData ||
+      !timeSelection ||
+      timelineData.granularity !== granularity ||
+      timelineData.buckets.length === 0 ||
+      timeSelection.startIdx < 0 ||
+      timeSelection.endIdx >= timelineData.buckets.length ||
+      timeSelection.startIdx > timeSelection.endIdx
+    ) {
       return { activeStartTs: null, activeEndTs: null, activePeriodLabel: null };
     }
-    const maxIdx = timelineData.buckets.length - 1;
-    const lo = Math.max(0, Math.min(maxIdx, timeSelection.startIdx));
-    const hi = Math.max(lo, Math.min(maxIdx, timeSelection.endIdx));
+    const { startIdx: lo, endIdx: hi } = timeSelection;
     return {
       activeStartTs: timelineData.buckets[lo].startSec,
       activeEndTs: timelineData.buckets[hi].endSec,
       activePeriodLabel: formatSelectionLabel(timelineData, { startIdx: lo, endIdx: hi }),
     };
-  }, [timelineData, timeSelection]);
+  }, [timelineData, granularity, timeSelection]);
 
   // Fetch scoped Sankey flow when a time subset is selected
   useEffect(() => {

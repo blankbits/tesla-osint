@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   TimelineGranularity,
   TimelinePayload,
@@ -35,8 +35,11 @@ export function formatSelectionLabel(
   selection: TimeRangeSelection
 ): string | null {
   if (!data || !selection || data.buckets.length === 0) return null;
-  const lo = Math.max(0, Math.min(data.buckets.length - 1, selection.startIdx));
-  const hi = Math.max(lo, Math.min(data.buckets.length - 1, selection.endIdx));
+  if (selection.startIdx < 0 || selection.endIdx >= data.buckets.length || selection.startIdx > selection.endIdx) {
+    return null;
+  }
+  const lo = selection.startIdx;
+  const hi = selection.endIdx;
   if (lo === hi) return data.buckets[lo].shortRangeLabel;
   const startPart = data.buckets[lo].shortRangeLabel.replace(/ CT$/, '');
   const endPart = data.buckets[hi].shortRangeLabel;
@@ -67,11 +70,25 @@ export function PipelineTimeline({
   const [dragAnchor, setDragAnchor] = useState<number | null>(null);
   const [dragCurrent, setDragCurrent] = useState<number | null>(null);
 
+  useEffect(() => {
+    setHoveredIdx(null);
+    setDragAnchor(null);
+    setDragCurrent(null);
+  }, [granularity, data?.granularity]);
+
   const buckets = data?.buckets ?? [];
   const count = buckets.length;
   const slotW = count > 0 ? PLOT_W / count : PLOT_W;
   const barW = count > 0 ? Math.max(2, Math.min(44, slotW * 0.72)) : 0;
   const maxVal = Math.max(1, data?.maxBucketCount ?? 1);
+
+  const safeSelection = useMemo<TimeRangeSelection>(() => {
+    if (!selection || !data || data.granularity !== granularity || count === 0) return null;
+    if (selection.startIdx < 0 || selection.endIdx >= count || selection.startIdx > selection.endIdx) {
+      return null;
+    }
+    return selection;
+  }, [selection, data, granularity, count]);
 
   const activeRange = useMemo<TimeRangeSelection>(() => {
     if (dragAnchor !== null && dragCurrent !== null) {
@@ -80,18 +97,18 @@ export function PipelineTimeline({
         endIdx: Math.max(dragAnchor, dragCurrent),
       };
     }
-    return selection;
-  }, [dragAnchor, dragCurrent, selection]);
+    return safeSelection;
+  }, [dragAnchor, dragCurrent, safeSelection]);
 
   const activeSum = useMemo(() => {
     if (buckets.length === 0) return 0;
-    if (!selection) return data?.totalTruePositives ?? 0;
+    if (!safeSelection) return data?.totalTruePositives ?? 0;
     let sum = 0;
-    for (let i = selection.startIdx; i <= selection.endIdx && i < buckets.length; i += 1) {
-      if (i >= 0) sum += buckets[i].truePositives;
+    for (let i = safeSelection.startIdx; i <= safeSelection.endIdx && i < buckets.length; i += 1) {
+      sum += buckets[i].truePositives;
     }
     return sum;
-  }, [buckets, selection, data?.totalTruePositives]);
+  }, [buckets, safeSelection, data?.totalTruePositives]);
 
   // X-axis tick indices thinned so labels never collide (~90px minimum spacing)
   const tickIndices = useMemo(() => {
@@ -148,9 +165,9 @@ export function PipelineTimeline({
     // Clicking the same single selected bar toggles back to All Period
     if (
       lo === hi &&
-      selection !== null &&
-      selection.startIdx === lo &&
-      selection.endIdx === hi
+      safeSelection !== null &&
+      safeSelection.startIdx === lo &&
+      safeSelection.endIdx === hi
     ) {
       onSelectionChange(null);
       return;
@@ -169,19 +186,19 @@ export function PipelineTimeline({
 
   const stepSelection = (dir: -1 | 1) => {
     if (count === 0) return;
-    if (!selection) {
+    if (!safeSelection) {
       const target = dir === -1 ? Math.max(0, count - 1) : count - 1;
       onSelectionChange({ startIdx: target, endIdx: target });
       return;
     }
-    const span = selection.endIdx - selection.startIdx;
-    const nextStart = Math.max(0, Math.min(count - 1 - span, selection.startIdx + dir));
+    const span = safeSelection.endIdx - safeSelection.startIdx;
+    const nextStart = Math.max(0, Math.min(count - 1 - span, safeSelection.startIdx + dir));
     onSelectionChange({ startIdx: nextStart, endIdx: nextStart + span });
   };
 
   const handleFromChange = (nextFrom: number) => {
     if (count === 0) return;
-    const curEnd = selection ? selection.endIdx : count - 1;
+    const curEnd = safeSelection ? safeSelection.endIdx : count - 1;
     const nextEnd = Math.max(nextFrom, curEnd);
     if (nextFrom === 0 && nextEnd === count - 1) {
       onSelectionChange(null);
@@ -192,7 +209,7 @@ export function PipelineTimeline({
 
   const handleToChange = (nextTo: number) => {
     if (count === 0) return;
-    const curStart = selection ? selection.startIdx : 0;
+    const curStart = safeSelection ? safeSelection.startIdx : 0;
     const nextStart = Math.min(curStart, nextTo);
     if (nextStart === 0 && nextTo === count - 1) {
       onSelectionChange(null);
@@ -201,10 +218,10 @@ export function PipelineTimeline({
     }
   };
 
-  const canStepPrev = count > 0 && (!selection || selection.startIdx > 0);
-  const canStepNext = count > 0 && selection !== null && selection.endIdx < count - 1;
+  const canStepPrev = count > 0 && (!safeSelection || safeSelection.startIdx > 0);
+  const canStepNext = count > 0 && safeSelection !== null && safeSelection.endIdx < count - 1;
   const hoveredBucket = hoveredIdx !== null ? buckets[hoveredIdx] : null;
-  const periodLabel = formatSelectionLabel(data, selection);
+  const periodLabel = formatSelectionLabel(data, safeSelection);
   const midTick = maxVal >= 4 ? Math.round(maxVal / 2) : null;
 
   return (
@@ -232,7 +249,7 @@ export function PipelineTimeline({
               <>
                 <strong className="good-text">{formatNumber(activeSum)}</strong>
                 {' true pos'}
-                {selection ? ' in window' : ' across all time'}
+                {safeSelection ? ' in window' : ' across all time'}
                 <span className="text-muted"> · click or drag bars</span>
               </>
             )}
@@ -437,7 +454,7 @@ export function PipelineTimeline({
         <div className="timeline-row">
           <button
             type="button"
-            className={`btn btn-xs timeline-all-btn${selection === null ? ' btn-toggle-on' : ''}`}
+            className={`btn btn-xs timeline-all-btn${safeSelection === null ? ' btn-toggle-on' : ''}`}
             onClick={() => onSelectionChange(null)}
           >
             All Period
@@ -467,7 +484,7 @@ export function PipelineTimeline({
         <div className="timeline-subset-row">
           <select
             className="control-select timeline-select"
-            value={selection ? selection.startIdx : 0}
+            value={safeSelection ? safeSelection.startIdx : 0}
             disabled={count === 0}
             onChange={(e) => handleFromChange(Number(e.target.value))}
             aria-label="Start period"
@@ -482,7 +499,7 @@ export function PipelineTimeline({
           <span className="timeline-dash">–</span>
           <select
             className="control-select timeline-select"
-            value={selection ? selection.endIdx : Math.max(0, count - 1)}
+            value={safeSelection ? safeSelection.endIdx : Math.max(0, count - 1)}
             disabled={count === 0}
             onChange={(e) => handleToChange(Number(e.target.value))}
             aria-label="End period"

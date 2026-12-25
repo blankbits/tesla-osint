@@ -127,7 +127,7 @@ export function PipelineSankey({
     const totalScreened = Math.max(1, flow.vlmScreened);
 
     // X coordinates for the 4 column bars
-    const colX = [170, 386, 612, 874];
+    const colX = [166, 378, 594, 876];
 
     // Col 1: Vehicles Detected
     const n1H = Math.min(200, USABLE_H - 20);
@@ -215,7 +215,7 @@ export function PipelineSankey({
       y: c3.y[2],
       h: c3.h[2],
       label: 'Below Gate < 0.32',
-      sublabel: 'color / <56px / DINOv2',
+      sublabel: 'color/<56px/DINOv2',
       count: flow.belowVlmGate,
       pctText: formatPct(flow.belowVlmGate / totalCrops, 1),
       color: '#475569',
