@@ -286,6 +286,8 @@ def select_active_learning_candidates(
     borderline_limit: int = 24,
     qbc_limit: int = 16,
     hard_neg_limit: int = 10,
+    min_crop_dim: int = 56,
+    max_per_camera: int = 2,
 ) -> list[dict[str, Any]]:
     """Select an informative, deduplicated batch of unlabeled candidates across 4 AL buckets."""
     rows = store._conn.execute(
@@ -297,7 +299,9 @@ def select_active_learning_candidates(
         WHERE c.human_label IS NULL
           AND c.vlm_verdict IS NOT NULL
           AND c.vlm_verdict != 'missing_asset'
-        """
+          AND MIN(c.crop_width, c.crop_height) >= ?
+        """,
+        (min_crop_dim,),
     ).fetchall()
     all_rows = [dict(r) for r in rows]
 
@@ -330,20 +334,55 @@ def select_active_learning_candidates(
         enriched["al_reason"] = reason
         selected.append(enriched)
 
-    # 1. Night / dusk / night_glare hits (newest first)
+    def _take_capped(
+        pool: list[dict[str, Any]],
+        limit: int,
+        bucket: str,
+        reason_fn: Any,
+        cam_taken: dict[str, int] | None = None,
+    ) -> None:
+        if limit <= 0:
+            return
+        counts = cam_taken if cam_taken is not None else {}
+        taken = 0
+        for r in pool:
+            if taken >= limit:
+                break
+            cid = str(r["candidate_id"])
+            if cid in seen:
+                continue
+            cam_id = str(r.get("camera_id"))
+            if max_per_camera > 0 and counts.get(cam_id, 0) >= max_per_camera:
+                continue
+            counts[cam_id] = counts.get(cam_id, 0) + 1
+            _take(r, bucket, reason_fn(r))
+            taken += 1
+
+    # 1. Night / dusk / night_glare hits (confirmed first, newest first, camera-capped)
     night_pool = [
         r
         for r in all_rows
         if r.get("vlm_verdict") in {"confirmed_cybercab", "possible_needs_review"}
         and (not bool(r.get("is_daytime", 1)) or _quality(r) == "night_glare")
     ]
-    night_pool.sort(key=lambda r: float(r.get("captured_at") or 0.0), reverse=True)
-    for r in night_pool[:night_limit]:
-        q = _quality(r)
-        reason = "night frame" if not bool(r.get("is_daytime", 1)) else f"day frame, {q}"
-        _take(r, "NIGHT_GLARE_HIT", reason)
+    night_pool.sort(
+        key=lambda r: (
+            0 if r.get("vlm_verdict") == "confirmed_cybercab" else 1,
+            -float(r.get("captured_at") or 0.0),
+        )
+    )
+    _take_capped(
+        night_pool,
+        night_limit,
+        "NIGHT_GLARE_HIT",
+        lambda r: (
+            "night frame"
+            if not bool(r.get("is_daytime", 1))
+            else f"day frame, {_quality(r)}"
+        ),
+    )
 
-    # 2. Borderline / blurry / small / low-confidence hits (lowest confidence first)
+    # 2. Borderline / blurry / low-confidence hits (lowest confidence first, camera-capped)
     border_pool = [
         r
         for r in all_rows
@@ -355,16 +394,17 @@ def select_active_learning_candidates(
                 and (
                     float(r.get("vlm_confidence") or 0.0) < 0.95
                     or _quality(r) in {"blurry", "occluded"}
-                    or min(int(r.get("crop_width") or 0), int(r.get("crop_height") or 0)) < 56
                 )
             )
         )
     ]
     border_pool.sort(key=lambda r: float(r.get("vlm_confidence") or 0.0))
-    for r in border_pool[:borderline_limit]:
-        q = _quality(r)
-        vc = float(r.get("vlm_confidence") or 0.0)
-        _take(r, "BORDERLINE_REVIEW", f"vlm={vc:.2f}, q={q}")
+    _take_capped(
+        border_pool,
+        borderline_limit,
+        "BORDERLINE_REVIEW",
+        lambda r: f"vlm={float(r.get('vlm_confidence') or 0.0):.2f}, q={_quality(r)}",
+    )
 
     # 3. Model disagreement (QBC) on daytime clear confirmed hits across unseen cameras
     qbc_pool = [
@@ -383,25 +423,28 @@ def select_active_learning_candidates(
             float(r.get("vlm_confidence") or 1.0),
         )
     )
-    cam_taken: dict[str, int] = {}
-    for r in qbc_pool:
-        if sum(1 for s in selected if s["al_bucket"] == "MODEL_DISAGREEMENT") >= qbc_limit:
-            break
-        cam_id = str(r.get("camera_id"))
-        if cam_taken.get(cam_id, 0) >= 2:
-            continue
-        cam_taken[cam_id] = cam_taken.get(cam_id, 0) + 1
-        emb = r.get("embedding_score")
-        unseen = "unseen cam" if cam_id not in labeled_pos_cams else "seen cam"
-        reason = (
-            f"DINOv2={float(emb):.2f} vs VLM hit · {unseen}"
-            if emb is not None
-            else f"clear hit · {unseen}"
-        )
-        _take(r, "MODEL_DISAGREEMENT", reason)
+    _take_capped(
+        qbc_pool,
+        qbc_limit,
+        "MODEL_DISAGREEMENT",
+        lambda r: (
+            f"DINOv2={float(r['embedding_score']):.2f} vs VLM hit · "
+            f"{'unseen cam' if str(r.get('camera_id')) not in labeled_pos_cams else 'seen cam'}"
+            if r.get("embedding_score") is not None
+            else (
+                "clear hit · "
+                f"{'unseen cam' if str(r.get('camera_id')) not in labeled_pos_cams else 'seen cam'}"
+            )
+        ),
+    )
 
-    # 4. Hard negative check (50% night, 50% day highest heuristic / embedding)
+    # 4. Hard negative check (50% night, 50% day highest Stage-2 DINOv2 / heuristic, camera-capped)
+    def _neg_rank(r: dict[str, Any]) -> float:
+        emb = r.get("embedding_score")
+        return float(emb) if emb is not None else float(r.get("heuristic_score") or 0.0)
+
     half_neg = hard_neg_limit // 2
+    neg_cam_taken: dict[str, int] = {}
     night_neg_pool = [
         r
         for r in all_rows
@@ -409,9 +452,18 @@ def select_active_learning_candidates(
         and r.get("vlm_verdict") == "not_cybercab"
         and not bool(r.get("is_daytime", 1))
     ]
-    night_neg_pool.sort(key=lambda r: float(r.get("heuristic_score") or 0.0), reverse=True)
-    for r in night_neg_pool[:half_neg]:
-        _take(r, "HARD_NEG_CHECK", f"night not_cybercab h={float(r['heuristic_score']):.2f}")
+    night_neg_pool.sort(key=_neg_rank, reverse=True)
+    _take_capped(
+        night_neg_pool,
+        half_neg,
+        "HARD_NEG_CHECK",
+        lambda r: (
+            f"night not_cybercab DINOv2={float(r['embedding_score']):.2f}"
+            if r.get("embedding_score") is not None
+            else f"night not_cybercab h={float(r['heuristic_score']):.2f}"
+        ),
+        cam_taken=neg_cam_taken,
+    )
 
     day_neg_rem = hard_neg_limit - sum(1 for s in selected if s["al_bucket"] == "HARD_NEG_CHECK")
     day_neg_pool = [
@@ -421,22 +473,18 @@ def select_active_learning_candidates(
         and r.get("vlm_verdict") == "not_cybercab"
         and bool(r.get("is_daytime", 1))
     ]
-    day_neg_pool.sort(
-        key=lambda r: (
-            float(r["embedding_score"])
+    day_neg_pool.sort(key=_neg_rank, reverse=True)
+    _take_capped(
+        day_neg_pool,
+        day_neg_rem,
+        "HARD_NEG_CHECK",
+        lambda r: (
+            f"day not_cybercab DINOv2={float(r['embedding_score']):.2f}"
             if r.get("embedding_score") is not None
-            else float(r.get("heuristic_score") or 0.0)
-        ),
-        reverse=True,
-    )
-    for r in day_neg_pool[:day_neg_rem]:
-        emb = r.get("embedding_score")
-        reason = (
-            f"day not_cybercab DINOv2={float(emb):.2f}"
-            if emb is not None
             else f"day not_cybercab h={float(r['heuristic_score']):.2f}"
-        )
-        _take(r, "HARD_NEG_CHECK", reason)
+        ),
+        cam_taken=neg_cam_taken,
+    )
 
     return selected
 
@@ -450,6 +498,7 @@ def generate_active_learning_html(
     gcs_bucket: str | None = None,
     title: str = "tesla-osint — Active Learning + Evening Batch",
     storage_key: str = "tesla_osint_labels_batch2_v1",
+    download_filename: str = "labels.json",
 ) -> dict[str, Any]:
     """Build a self-contained HTML labeling gallery tagged by active-learning bucket."""
     cam_map = {c.camera_id: c.location_name for c in (cameras or [])}
@@ -616,13 +665,13 @@ def generate_active_learning_html(
   <div class="toolbar">
     <div>
       <h1>{html.escape(title)} ({len(selected)} cards)</h1>
-      <div class="toolbar-sub">Active learning + evening review · Source: City of Austin Open Data (Austin Transportation &amp; Public Works Department).</div>
+      <div class="toolbar-sub">Label ONLY the cropped/boxed vehicle · 3 classes: Cybercab / Hard Neg / Unidentifiable · Source: City of Austin Open Data (Austin Transportation &amp; Public Works Department).</div>
       <div class="counts" style="margin-top:6px;">{bucket_pills}</div>
     </div>
     <div class="counts" id="counts"></div>
     <div class="actions">
       <button type="button" class="act-btn secondary" id="clearBtn">Clear Local</button>
-      <button type="button" class="act-btn" id="downloadBtn">Download labels.json</button>
+      <button type="button" class="act-btn" id="downloadBtn">Download {html.escape(download_filename)}</button>
     </div>
   </div>
   <main class="grid">
@@ -630,6 +679,7 @@ def generate_active_learning_html(
   </main>
   <script>
     const STORAGE_KEY = {json.dumps(storage_key)};
+    const DOWNLOAD_NAME = {json.dumps(download_filename)};
     const CLASSES = {classes_json};
     let labels = {{}};
     try {{
@@ -674,7 +724,7 @@ def generate_active_learning_html(
       const blob = new Blob([JSON.stringify(labels, null, 2) + "\\n"], {{ type: "application/json" }});
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = "labels.json";
+      a.download = DOWNLOAD_NAME;
       a.click();
       URL.revokeObjectURL(a.href);
     }});
