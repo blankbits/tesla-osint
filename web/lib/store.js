@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pipeline } from 'node:stream/promises';
 import {
   GCS_BUCKET,
   downloadObjectBuffer,
+  fetchObjectStream,
   getObjectMeta,
   listObjects,
   parseGsUri,
@@ -101,6 +103,28 @@ function openReadOnlyDb(filePath) {
     db = null;
   }
   db = new DatabaseSync(filePath, { readOnly: true });
+  try {
+    // Keep SQLite page cache bounded (~16 MiB) for memory-constrained containers.
+    db.exec('PRAGMA cache_size = -16384;');
+  } catch {
+    // ignore if unsupported on read-only handles
+  }
+}
+
+function cleanupStaleDbTempFiles() {
+  try {
+    for (const name of fs.readdirSync(CACHE_DIR)) {
+      if (name.startsWith('state.db.tmp.')) {
+        try {
+          fs.unlinkSync(path.join(CACHE_DIR, name));
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+    }
+  } catch {
+    // CACHE_DIR may not exist yet
+  }
 }
 
 async function syncStateDb() {
@@ -112,13 +136,25 @@ async function syncStateDb() {
   if (db && dbGeneration === remoteGen) {
     return false;
   }
-  const buf = await downloadObjectBuffer('state/state.db');
-  if (!buf) {
-    throw new Error('Failed to download state/state.db');
-  }
   fs.mkdirSync(CACHE_DIR, { recursive: true });
+  cleanupStaleDbTempFiles();
+
+  const dl = await fetchObjectStream('state/state.db');
+  if (!dl || !dl.stream) {
+    throw new Error('Failed to stream state/state.db');
+  }
   const tmpPath = path.join(CACHE_DIR, `state.db.tmp.${process.pid}.${Date.now()}`);
-  fs.writeFileSync(tmpPath, buf);
+  try {
+    await pipeline(dl.stream, fs.createWriteStream(tmpPath));
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+
   // Close existing DB handle before replacing file cleanly
   if (db) {
     try {
