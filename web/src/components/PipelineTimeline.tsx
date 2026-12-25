@@ -275,254 +275,47 @@ export function PipelineTimeline({
 
   return (
     <div className="panel timeline-panel" aria-label="True positives timeline filter">
-      <div className="timeline-chart-col">
-        <div className="timeline-head">
-          <div className="timeline-title-wrap">
-            <span className="section-title">True Positives Over Time</span>
-            {periodLabel && (
-              <span className="timeline-period-pill mono">
-                <span>{periodLabel}</span>
-                <button
-                  type="button"
-                  className="timeline-pill-clear"
-                  onClick={() => onSelectionChange(null)}
-                  aria-label="Clear time filter"
-                  title="Reset to all time"
-                >
-                  ×
-                </button>
-              </span>
-            )}
-          </div>
-          <span className="timeline-readout mono">
-            {hoveredBucket ? (
-              <>
-                <span className="text-secondary">{hoveredBucket.shortRangeLabel}</span>
-                {' · '}
-                <strong className="good-text">{formatNumber(hoveredBucket.truePositives)}</strong>
-                {' true pos'}
-                <span className="text-muted"> · {formatNumber(hoveredBucket.frames)} frames</span>
-              </>
-            ) : loading && !data ? (
-              'Loading timeline…'
-            ) : (
-              <>
-                <strong className="good-text">{formatNumber(activeSum)}</strong>
-                {' true pos · '}
-                {safeSelection ? 'in window' : 'all time'}
-                <span className="timeline-drag-hint text-muted"> · click or drag bars</span>
-              </>
-            )}
-          </span>
+      <div className="timeline-head">
+        <div className="timeline-title-wrap">
+          <span className="section-title">True Positives Timeline</span>
+          {periodLabel && (
+            <span className="timeline-period-pill mono">
+              <span>{periodLabel}</span>
+              <button
+                type="button"
+                className="timeline-pill-clear"
+                onClick={() => onSelectionChange(null)}
+                aria-label="Clear time filter"
+                title="Reset to all time"
+              >
+                ×
+              </button>
+            </span>
+          )}
         </div>
-
-        {count === 0 ? (
-          <div className="timeline-empty muted">
-            {loading ? 'Loading timeline…' : 'No frames recorded yet.'}
-          </div>
-        ) : (
-          <div className="timeline-chart-grid">
-            <div className="timeline-y-axis mono" aria-hidden="true">
-              <span className="timeline-y-tick" style={{ top: `${PAD_T}px` }}>
-                {maxVal}
-              </span>
-              {midTick !== null && (
-                <span
-                  className="timeline-y-tick"
-                  style={{ top: `${PAD_T + INNER_H - (midTick / maxVal) * INNER_H}px` }}
-                >
-                  {midTick}
-                </span>
-              )}
-              <span className="timeline-y-tick" style={{ top: `${PAD_T + INNER_H}px` }}>
-                0
-              </span>
-            </div>
-
-            <div className="timeline-plot-col">
-              <div className="timeline-plot-area" ref={plotWrapRef}>
-                <svg
-                  ref={svgRef}
-                  className="timeline-svg"
-                  viewBox={`0 0 ${plotW} ${PLOT_H}`}
-                  width="100%"
-                  height={PLOT_H}
-                  role="img"
-                  aria-label={`Bar chart of confirmed Cybercabs aggregated by ${granularity}`}
-                  onPointerDown={handlePointerDown}
-                  onPointerMove={handlePointerMove}
-                  onPointerUp={commitDrag}
-                  onPointerCancel={cancelDrag}
-                  onPointerLeave={handlePointerLeave}
-                >
-                  {/* Horizontal gridlines */}
-                  <line
-                    x1={0}
-                    y1={PAD_T + INNER_H}
-                    x2={plotW}
-                    y2={PAD_T + INNER_H}
-                    stroke="#1c2636"
-                    strokeWidth="1"
-                  />
-                  {midTick !== null && (
-                    <line
-                      x1={0}
-                      y1={PAD_T + INNER_H - (midTick / maxVal) * INNER_H}
-                      x2={plotW}
-                      y2={PAD_T + INNER_H - (midTick / maxVal) * INNER_H}
-                      stroke="#141c28"
-                      strokeDasharray="3 3"
-                      strokeWidth="1"
-                    />
-                  )}
-                  <line
-                    x1={0}
-                    y1={PAD_T}
-                    x2={plotW}
-                    y2={PAD_T}
-                    stroke="#141c28"
-                    strokeDasharray="3 3"
-                    strokeWidth="1"
-                  />
-
-                  {/* Selection / Brush band */}
-                  {activeRange && (
-                    <g>
-                      <rect
-                        x={bandX}
-                        y={PAD_T - 2}
-                        width={bandW}
-                        height={INNER_H + 2}
-                        fill="rgba(56, 189, 248, 0.14)"
-                        rx="2"
-                        pointerEvents="none"
-                      />
-                      <line
-                        x1={bandX}
-                        y1={PAD_T - 2}
-                        x2={bandX}
-                        y2={PAD_T + INNER_H}
-                        stroke="#38bdf8"
-                        strokeWidth="1.5"
-                        pointerEvents="none"
-                      />
-                      <line
-                        x1={bandX + bandW}
-                        y1={PAD_T - 2}
-                        x2={bandX + bandW}
-                        y2={PAD_T + INNER_H}
-                        stroke="#38bdf8"
-                        strokeWidth="1.5"
-                        pointerEvents="none"
-                      />
-                      <rect
-                        x={bandX - 1.5}
-                        y={PAD_T + INNER_H / 2 - 9}
-                        width="3"
-                        height="18"
-                        rx="1.5"
-                        fill="#38bdf8"
-                        pointerEvents="none"
-                      />
-                      <rect
-                        x={bandX + bandW - 1.5}
-                        y={PAD_T + INNER_H / 2 - 9}
-                        width="3"
-                        height="18"
-                        rx="1.5"
-                        fill="#38bdf8"
-                        pointerEvents="none"
-                      />
-                    </g>
-                  )}
-
-                  {/* Bars */}
-                  {buckets.map((b, i) => {
-                    const x = i * slotW + (slotW - barW) / 2;
-                    const isSelected =
-                      activeRange === null ||
-                      (i >= activeRange.startIdx && i <= activeRange.endIdx);
-                    const isHovered = hoveredIdx === i;
-                    const h =
-                      b.truePositives > 0
-                        ? Math.max(3, (b.truePositives / maxVal) * INNER_H)
-                        : 2;
-                    const y = PAD_T + INNER_H - h;
-                    const fill =
-                      b.truePositives === 0
-                        ? isSelected
-                          ? 'rgba(71, 85, 105, 0.45)'
-                          : 'rgba(51, 65, 85, 0.22)'
-                        : isHovered
-                          ? '#34d399'
-                          : isSelected
-                            ? '#10b981'
-                            : 'rgba(148, 163, 184, 0.24)';
-
-                    return (
-                      <rect
-                        key={b.startSec}
-                        x={x}
-                        y={y}
-                        width={barW}
-                        height={h}
-                        rx={barW >= 6 ? 2 : 0.5}
-                        fill={fill}
-                      >
-                        <title>{`${b.shortRangeLabel}: ${b.truePositives} true positives (${b.frames} frames)`}</title>
-                      </rect>
-                    );
-                  })}
-
-                  {/* Invisible resize handles on active selection edges */}
-                  {safeSelection !== null && dragAnchor === null && (
-                    <g>
-                      <rect
-                        x={Math.max(0, bandX - 6)}
-                        y={PAD_T - 2}
-                        width="12"
-                        height={INNER_H + 2}
-                        fill="transparent"
-                        style={{ cursor: 'ew-resize' }}
-                        onPointerDown={(e) => handleResizeDown(e, 'left')}
-                      />
-                      <rect
-                        x={Math.min(plotW - 12, bandX + bandW - 6)}
-                        y={PAD_T - 2}
-                        width="12"
-                        height={INNER_H + 2}
-                        fill="transparent"
-                        style={{ cursor: 'ew-resize' }}
-                        onPointerDown={(e) => handleResizeDown(e, 'right')}
-                      />
-                    </g>
-                  )}
-                </svg>
-              </div>
-
-              <div className="timeline-x-axis mono" aria-hidden="true">
-                {tickIndices.map((idx, pos) => {
-                  const b = buckets[idx];
-                  const pct = ((idx + 0.5) / count) * 100;
-                  const style =
-                    pos === 0 && pct < 12
-                      ? { left: '0px' }
-                      : pos === tickIndices.length - 1 && pct > 88
-                        ? { right: '0px' }
-                        : { left: `${pct}%`, transform: 'translateX(-50%)' };
-                  return (
-                    <span key={b.startSec} className="timeline-x-tick" style={style}>
-                      {b.axisLabel}
-                    </span>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        )}
+        <span className="timeline-readout mono">
+          {hoveredBucket ? (
+            <>
+              <span className="text-secondary">{hoveredBucket.shortRangeLabel}</span>
+              {' · '}
+              <strong className="good-text">{formatNumber(hoveredBucket.truePositives)}</strong>
+              {' true pos'}
+              <span className="text-muted"> · {formatNumber(hoveredBucket.frames)} frames</span>
+            </>
+          ) : loading && !data ? (
+            'Loading timeline…'
+          ) : (
+            <>
+              <strong className="good-text">{formatNumber(activeSum)}</strong>
+              {' true pos · '}
+              {safeSelection ? 'in window' : 'all time'}
+              <span className="timeline-drag-hint text-muted"> · click or drag bars</span>
+            </>
+          )}
+        </span>
       </div>
 
-      <div className="timeline-controls">
+      <div className="timeline-controls-row">
         <div className="timeline-controls-top">
           <div className="seg-group timeline-gran-seg" role="group" aria-label="Time aggregate">
             {GRAN_OPTIONS.map((opt) => (
@@ -604,6 +397,211 @@ export function PipelineTimeline({
           </select>
         </div>
       </div>
+
+      {count === 0 ? (
+        <div className="timeline-empty muted">
+          {loading ? 'Loading timeline…' : 'No frames recorded yet.'}
+        </div>
+      ) : (
+        <div className="timeline-chart-grid">
+          <div className="timeline-y-axis mono" aria-hidden="true">
+            <span className="timeline-y-tick" style={{ top: `${PAD_T}px` }}>
+              {maxVal}
+            </span>
+            {midTick !== null && (
+              <span
+                className="timeline-y-tick"
+                style={{ top: `${PAD_T + INNER_H - (midTick / maxVal) * INNER_H}px` }}
+              >
+                {midTick}
+              </span>
+            )}
+            <span className="timeline-y-tick" style={{ top: `${PAD_T + INNER_H}px` }}>
+              0
+            </span>
+          </div>
+
+          <div className="timeline-plot-col">
+            <div className="timeline-plot-area" ref={plotWrapRef}>
+              <svg
+                ref={svgRef}
+                className="timeline-svg"
+                viewBox={`0 0 ${plotW} ${PLOT_H}`}
+                width="100%"
+                height={PLOT_H}
+                role="img"
+                aria-label={`Bar chart of confirmed Cybercabs aggregated by ${granularity}`}
+                onPointerDown={handlePointerDown}
+                onPointerMove={handlePointerMove}
+                onPointerUp={commitDrag}
+                onPointerCancel={cancelDrag}
+                onPointerLeave={handlePointerLeave}
+              >
+                {/* Horizontal gridlines */}
+                <line
+                  x1={0}
+                  y1={PAD_T + INNER_H}
+                  x2={plotW}
+                  y2={PAD_T + INNER_H}
+                  stroke="#1c2636"
+                  strokeWidth="1"
+                />
+                {midTick !== null && (
+                  <line
+                    x1={0}
+                    y1={PAD_T + INNER_H - (midTick / maxVal) * INNER_H}
+                    x2={plotW}
+                    y2={PAD_T + INNER_H - (midTick / maxVal) * INNER_H}
+                    stroke="#141c28"
+                    strokeDasharray="3 3"
+                    strokeWidth="1"
+                  />
+                )}
+                <line
+                  x1={0}
+                  y1={PAD_T}
+                  x2={plotW}
+                  y2={PAD_T}
+                  stroke="#141c28"
+                  strokeDasharray="3 3"
+                  strokeWidth="1"
+                />
+
+                {/* Selection / Brush band */}
+                {activeRange && (
+                  <g>
+                    <rect
+                      x={bandX}
+                      y={PAD_T - 2}
+                      width={bandW}
+                      height={INNER_H + 2}
+                      fill="rgba(56, 189, 248, 0.14)"
+                      rx="2"
+                      pointerEvents="none"
+                    />
+                    <line
+                      x1={bandX}
+                      y1={PAD_T - 2}
+                      x2={bandX}
+                      y2={PAD_T + INNER_H}
+                      stroke="#38bdf8"
+                      strokeWidth="1.5"
+                      pointerEvents="none"
+                    />
+                    <line
+                      x1={bandX + bandW}
+                      y1={PAD_T - 2}
+                      x2={bandX + bandW}
+                      y2={PAD_T + INNER_H}
+                      stroke="#38bdf8"
+                      strokeWidth="1.5"
+                      pointerEvents="none"
+                    />
+                    <rect
+                      x={bandX - 1.5}
+                      y={PAD_T + INNER_H / 2 - 9}
+                      width="3"
+                      height="18"
+                      rx="1.5"
+                      fill="#38bdf8"
+                      pointerEvents="none"
+                    />
+                    <rect
+                      x={bandX + bandW - 1.5}
+                      y={PAD_T + INNER_H / 2 - 9}
+                      width="3"
+                      height="18"
+                      rx="1.5"
+                      fill="#38bdf8"
+                      pointerEvents="none"
+                    />
+                  </g>
+                )}
+
+                {/* Bars */}
+                {buckets.map((b, i) => {
+                  const x = i * slotW + (slotW - barW) / 2;
+                  const isSelected =
+                    activeRange === null ||
+                    (i >= activeRange.startIdx && i <= activeRange.endIdx);
+                  const isHovered = hoveredIdx === i;
+                  const h =
+                    b.truePositives > 0
+                      ? Math.max(3, (b.truePositives / maxVal) * INNER_H)
+                      : 2;
+                  const y = PAD_T + INNER_H - h;
+                  const fill =
+                    b.truePositives === 0
+                      ? isSelected
+                        ? 'rgba(71, 85, 105, 0.45)'
+                        : 'rgba(51, 65, 85, 0.22)'
+                      : isHovered
+                        ? '#34d399'
+                        : isSelected
+                          ? '#10b981'
+                          : 'rgba(148, 163, 184, 0.24)';
+
+                  return (
+                    <rect
+                      key={b.startSec}
+                      x={x}
+                      y={y}
+                      width={barW}
+                      height={h}
+                      rx={barW >= 6 ? 2 : 0.5}
+                      fill={fill}
+                    >
+                      <title>{`${b.shortRangeLabel}: ${b.truePositives} true positives (${b.frames} frames)`}</title>
+                    </rect>
+                  );
+                })}
+
+                {/* Invisible resize handles on active selection edges */}
+                {safeSelection !== null && dragAnchor === null && (
+                  <g>
+                    <rect
+                      x={Math.max(0, bandX - 6)}
+                      y={PAD_T - 2}
+                      width="12"
+                      height={INNER_H + 2}
+                      fill="transparent"
+                      style={{ cursor: 'ew-resize' }}
+                      onPointerDown={(e) => handleResizeDown(e, 'left')}
+                    />
+                    <rect
+                      x={Math.min(plotW - 12, bandX + bandW - 6)}
+                      y={PAD_T - 2}
+                      width="12"
+                      height={INNER_H + 2}
+                      fill="transparent"
+                      style={{ cursor: 'ew-resize' }}
+                      onPointerDown={(e) => handleResizeDown(e, 'right')}
+                    />
+                  </g>
+                )}
+              </svg>
+            </div>
+
+            <div className="timeline-x-axis mono" aria-hidden="true">
+              {tickIndices.map((idx, pos) => {
+                const b = buckets[idx];
+                const pct = ((idx + 0.5) / count) * 100;
+                const style =
+                  pos === 0 && pct < 12
+                    ? { left: '0px' }
+                    : pos === tickIndices.length - 1 && pct > 88
+                      ? { right: '0px' }
+                      : { left: `${pct}%`, transform: 'translateX(-50%)' };
+                return (
+                  <span key={b.startSec} className="timeline-x-tick" style={style}>
+                    {b.axisLabel}
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

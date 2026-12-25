@@ -10,26 +10,32 @@ import type {
   SummaryPayload,
   TimeZoneKey,
 } from '../types/osint';
-import {
-  abbreviateModel,
-  compactModelLabel,
-  formatNumber,
-  formatPct,
-  formatRelative,
-  formatScore,
-  formatTimestamp,
-  humanLabelMeta,
-  verdictMeta,
-} from '../utils/format';
+import { abbreviateModel, compactModelLabel, formatNumber, formatPct } from '../utils/format';
+import type { MediaSourceMode } from './CandidateImage';
+import { EventLogView } from './EventLogView';
 
 export type MapVizMode = 'combo' | 'heatmap' | 'pointcloud';
+
+type MapSortKey = 'newest' | 'embedding_desc' | 'heuristic_desc' | 'vlm_desc' | 'yolo_desc';
+
+const EVENT_PAGE_SIZE = 50;
+
+const WINDOW_LABELS: Record<string, string> = {
+  '1': 'Last 1h',
+  '3': 'Last 3h',
+  '24': 'Last 24h',
+};
 
 interface MapTabProps {
   summary: SummaryPayload | null;
   timezone: TimeZoneKey;
   refreshTick: number;
-  onOpenCandidateLightbox: (items: CandidateRecord[], index: number) => void;
-  onInspectInRaw: (candidateId: string) => void;
+  onOpenCandidateLightbox: (
+    items: CandidateRecord[],
+    index: number,
+    initialMode?: MediaSourceMode
+  ) => void;
+  onInspectInRaw?: (candidateId: string) => void;
 }
 
 // 256-entry RGBA lookup table: transparent -> cyan -> emerald -> amber -> bright gold
@@ -76,13 +82,19 @@ export function MapTab({
   timezone,
   refreshTick,
   onOpenCandidateLightbox,
-  onInspectInRaw,
 }: MapTabProps) {
   const [vizMode, setVizMode] = useState<MapVizMode>('combo');
   const [scope, setScope] = useState<'confirmed' | 'review' | 'human'>('confirmed');
   const [hours, setHours] = useState<string>('0');
   const [showPolled, setShowPolled] = useState<boolean>(false);
   const [selectedCamId, setSelectedCamId] = useState<string | null>(null);
+
+  // Event Log controls (client-side over loaded map points)
+  const [sort, setSort] = useState<MapSortKey>('newest');
+  const [searchInput, setSearchInput] = useState('');
+  const [search, setSearch] = useState('');
+  const [pageOffset, setPageOffset] = useState(0);
+  const [activeDetail, setActiveDetail] = useState<CandidateRecord | null>(null);
 
   const [data, setData] = useState<MapPayload | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -108,6 +120,16 @@ export function MapTab({
   const vlmShort = abbreviateModel(vlmFull);
   const vlmCompact = compactModelLabel(vlmFull);
 
+  useEffect(() => {
+    const trimmed = searchInput.trim();
+    if (trimmed === search) return;
+    const id = window.setTimeout(() => {
+      setSearch(trimmed);
+      setPageOffset(0);
+    }, 220);
+    return () => window.clearTimeout(id);
+  }, [searchInput, search]);
+
   const fetchMap = useCallback(async () => {
     try {
       setLoading(true);
@@ -131,6 +153,17 @@ export function MapTab({
   useEffect(() => {
     void fetchMap();
   }, [fetchMap]);
+
+  // Clear selected camera if scope/hours change drops it from the dataset
+  useEffect(() => {
+    if (selectedCamId && data && !data.cameras.some((c) => c.cameraId === selectedCamId)) {
+      setSelectedCamId(null);
+    }
+  }, [data, selectedCamId]);
+
+  useEffect(() => {
+    setPageOffset(0);
+  }, [selectedCamId, scope, hours, sort, search]);
 
   // Draw HTML5 2D Canvas heatmap & point cloud aligned to Leaflet container coords
   const drawOverlay = useCallback(() => {
@@ -169,7 +202,6 @@ export function MapTab({
       const hctx = heatCanvas.getContext('2d');
       if (hctx) {
         const radius = Math.max(20, Math.min(64, 14 + (zoom - 11) * 9));
-        // Group by camera so multi-hit cameras scale alpha smoothly without clipping immediately
         const maxCamHits = Math.max(1, ...payload.cameras.map((c) => c.hitCount));
 
         for (const cam of payload.cameras) {
@@ -220,13 +252,11 @@ export function MapTab({
         if (px < -16 || px > w + 16 || py < -16 || py > h + 16) continue;
         const color = pointColor(pt.vlmConfidence);
 
-        // Soft halo
         ctx.beginPath();
         ctx.arc(px, py, 7.2, 0, Math.PI * 2);
         ctx.fillStyle = `${color}28`;
         ctx.fill();
 
-        // Crisp core point
         ctx.beginPath();
         ctx.arc(px, py, 2.8, 0, Math.PI * 2);
         ctx.fillStyle = color;
@@ -253,7 +283,8 @@ export function MapTab({
         maxNativeZoom: 16,
         maxZoom: 19,
         zIndex: 1,
-        attribution: 'Tiles &copy; Esri &copy; OpenStreetMap · City of Austin — Austin Transportation & Public Works',
+        attribution:
+          'Tiles &copy; Esri &copy; OpenStreetMap · City of Austin — Austin Transportation & Public Works',
       }
     ).addTo(map);
 
@@ -357,7 +388,7 @@ export function MapTab({
             { direction: 'top', offset: [0, -6] }
           )
           .on('click', () => {
-            setSelectedCamId(cam.cameraId);
+            setSelectedCamId((prev) => (prev === cam.cameraId ? null : cam.cameraId));
           })
           .addTo(markersLayer);
       }
@@ -388,21 +419,114 @@ export function MapTab({
     }
   };
 
+  const handleCameraSelect = (camId: string) => {
+    if (!camId) {
+      setSelectedCamId(null);
+      return;
+    }
+    const cam = data?.cameras.find((c) => c.cameraId === camId);
+    if (cam) {
+      focusCamera(cam);
+    } else {
+      setSelectedCamId(camId);
+    }
+  };
+
   const selectedCluster = useMemo(
     () => data?.cameras.find((c) => c.cameraId === selectedCamId) ?? null,
     [data, selectedCamId]
   );
 
-  const selectedPoints: MapPoint[] = useMemo(() => {
-    if (!data || !selectedCamId) return [];
-    return data.points.filter((p) => p.cameraId === selectedCamId);
-  }, [data, selectedCamId]);
+  const filteredPoints: MapPoint[] = useMemo(() => {
+    const base = data?.points ?? [];
+    const q = search.toLowerCase();
+    const out = base.filter((pt) => {
+      if (selectedCamId && pt.cameraId !== selectedCamId) return false;
+      if (q) {
+        const hay = [
+          pt.candidateId,
+          pt.cameraId,
+          pt.locationName,
+          ...(pt.observedCues || []),
+          pt.confuserCheck || '',
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const sorted = [...out];
+    if (sort === 'embedding_desc') {
+      sorted.sort((a, b) => (b.embeddingScore ?? -1) - (a.embeddingScore ?? -1));
+    } else if (sort === 'heuristic_desc') {
+      sorted.sort((a, b) => (b.heuristicScore ?? -1) - (a.heuristicScore ?? -1));
+    } else if (sort === 'vlm_desc') {
+      sorted.sort((a, b) => (b.vlmConfidence ?? -1) - (a.vlmConfidence ?? -1));
+    } else if (sort === 'yolo_desc') {
+      sorted.sort((a, b) => (b.yoloConf ?? -1) - (a.yoloConf ?? -1));
+    } else {
+      sorted.sort((a, b) => b.capturedAtEpoch - a.capturedAtEpoch);
+    }
+    return sorted;
+  }, [data, selectedCamId, search, sort]);
+
+  const pageItems = useMemo(
+    () => filteredPoints.slice(pageOffset, pageOffset + EVENT_PAGE_SIZE),
+    [filteredPoints, pageOffset]
+  );
+
+  // Keep active inspector synced with the filtered list
+  useEffect(() => {
+    if (filteredPoints.length === 0) {
+      if (activeDetail !== null) setActiveDetail(null);
+      return;
+    }
+    if (!activeDetail || !filteredPoints.some((p) => p.candidateId === activeDetail.candidateId)) {
+      setActiveDetail(filteredPoints[0]);
+    }
+  }, [filteredPoints, activeDetail]);
+
+  const windowPillLabel = hours !== '0' ? WINDOW_LABELS[hours] || `Last ${hours}h` : null;
 
   return (
     <section className="tab-view" aria-label="Cybercab sightings map">
-      {/* Toolbar */}
-      <div className="panel toolbar-panel">
-        <div className="filter-group">
+      {/* Map Section */}
+      <div className="panel map-panel">
+        <div className="map-head">
+          <div className="map-title-group">
+            <span className="section-title">Map</span>
+            {selectedCluster && (
+              <span className="timeline-period-pill mono">
+                <span>
+                  CAM {selectedCluster.cameraId} · {selectedCluster.locationName}
+                </span>
+                <button
+                  type="button"
+                  className="timeline-pill-clear"
+                  onClick={() => setSelectedCamId(null)}
+                  aria-label="Clear camera filter"
+                  title="Show all cameras"
+                >
+                  ×
+                </button>
+              </span>
+            )}
+            <span className="sankey-hint mono map-hint">
+              Click any camera marker to filter event log
+            </span>
+          </div>
+          <span className="result-count">
+            {data
+              ? `${formatNumber(data.points.length)} hits across ${formatNumber(data.cameras.length)} cams`
+              : loading
+                ? 'Loading map…'
+                : '0 hits'}
+          </span>
+        </div>
+
+        <div className="map-controls-row">
           <div className="seg-group" role="group" aria-label="Map visualization mode">
             <button
               type="button"
@@ -431,21 +555,30 @@ export function MapTab({
             <button
               type="button"
               className={`btn btn-xs${scope === 'confirmed' ? ' btn-toggle-on' : ''}`}
-              onClick={() => setScope('confirmed')}
+              onClick={() => {
+                setScope('confirmed');
+                setSelectedCamId(null);
+              }}
             >
               Confirmed
             </button>
             <button
               type="button"
               className={`btn btn-xs${scope === 'review' ? ' btn-toggle-on' : ''}`}
-              onClick={() => setScope('review')}
+              onClick={() => {
+                setScope('review');
+                setSelectedCamId(null);
+              }}
             >
               + Review
             </button>
             <button
               type="button"
               className={`btn btn-xs${scope === 'human' ? ' btn-toggle-on' : ''}`}
-              onClick={() => setScope('human')}
+              onClick={() => {
+                setScope('human');
+                setSelectedCamId(null);
+              }}
             >
               Human
             </button>
@@ -454,7 +587,10 @@ export function MapTab({
           <select
             className="control-select"
             value={hours}
-            onChange={(e) => setHours(e.target.value)}
+            onChange={(e) => {
+              setHours(e.target.value);
+              setSelectedCamId(null);
+            }}
             aria-label="Time window"
           >
             <option value="0">Window: All Time</option>
@@ -470,31 +606,19 @@ export function MapTab({
           >
             Polled Cams{data ? ` (${data.polledCameras.length})` : ''}
           </button>
-        </div>
 
-        <div className="filter-group">
-          <span className="result-count">
-            {data
-              ? `${formatNumber(data.points.length)} hits across ${formatNumber(data.cameras.length)} cams`
-              : loading
-                ? 'Loading map…'
-                : '0 hits'}
-          </span>
           <button type="button" className="btn btn-xs" onClick={resetView}>
             Reset View
           </button>
         </div>
-      </div>
 
-      {error && (
-        <div className="error-banner" role="alert">
-          {error}
-        </div>
-      )}
+        {error && (
+          <div className="error-banner" role="alert">
+            {error}
+          </div>
+        )}
 
-      {/* Map + Side Panel */}
-      <div className="map-layout">
-        <div className="panel map-frame-panel">
+        <div className="map-frame-wrap">
           <div ref={mapContainerRef} className="map-canvas" />
           <canvas ref={canvasRef} className="map-overlay-canvas" aria-hidden="true" />
 
@@ -525,155 +649,77 @@ export function MapTab({
             )}
           </div>
         </div>
-
-        {/* Right Hotspot / Camera Sightings Panel */}
-        <aside className="panel map-sidebar">
-          {selectedCluster ? (
-            <>
-              <div className="map-side-head">
-                <button
-                  type="button"
-                  className="btn btn-xs"
-                  onClick={() => setSelectedCamId(null)}
-                >
-                  ← All Hotspots
-                </button>
-                <span className="badge badge-green">
-                  {selectedCluster.hitCount} HIT{selectedCluster.hitCount > 1 ? 'S' : ''}
-                </span>
-              </div>
-
-              <div className="map-selected-meta">
-                <div className="loc-title">
-                  <span className="cam-chip">CAM {selectedCluster.cameraId}</span>
-                  <span className="intersection-text">{selectedCluster.locationName}</span>
-                </div>
-                <div className="loc-meta mono">
-                  <span title={vlmFull}>{vlmCompact} avg {formatPct(selectedCluster.avgVlm, 1)}</span>
-                  <span>·</span>
-                  <span>Color {formatScore(selectedCluster.avgHeuristic, 2)}</span>
-                  <span>·</span>
-                  <span>{detShort} {formatScore(selectedCluster.avgYolo, 2)}</span>
-                </div>
-              </div>
-
-              <div className="map-side-list">
-                {selectedPoints.map((pt, idx) => {
-                  const vm = verdictMeta(pt.vlmVerdict);
-                  const hm = pt.humanLabel ? humanLabelMeta(pt.humanLabel) : null;
-                  const cues = pt.observedCues.slice(0, 3).join(' · ');
-                  return (
-                    <article key={pt.candidateId} className="map-sighting-card">
-                      <button
-                        type="button"
-                        className="map-sighting-thumb"
-                        onClick={() => onOpenCandidateLightbox(selectedPoints, idx)}
-                      >
-                        {pt.cropUrl ? (
-                          <img src={pt.cropUrl} alt="" loading="lazy" />
-                        ) : (
-                          <span className="map-thumb-placeholder" aria-label="Hidden for privacy">
-                            <svg
-                              width="16"
-                              height="16"
-                              viewBox="0 0 24 24"
-                              fill="none"
-                              stroke="currentColor"
-                              strokeWidth="1.75"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                              aria-hidden="true"
-                            >
-                              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                            </svg>
-                          </span>
-                        )}
-                      </button>
-                      <div className="map-sighting-body">
-                        <div className="badge-row">
-                          <span className={`badge badge-${vm.tone}`} title={vlmFull}>
-                            {vlmCompact} {formatPct(pt.vlmConfidence, 0)}
-                          </span>
-                          {hm && <span className={`badge badge-${hm.tone}`}>{hm.shortLabel}</span>}
-                        </div>
-                        <div className="mono text-secondary xs">
-                          {formatTimestamp(pt.capturedAt, timezone)} · {formatRelative(pt.capturedAt)}
-                        </div>
-                        <div className="map-cue-text">{cues || pt.confuserCheck || '—'}</div>
-                        <button
-                          type="button"
-                          className="link-btn mono xs"
-                          onClick={() => onInspectInRaw(pt.candidateId)}
-                        >
-                          Cascade →
-                        </button>
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="map-side-head">
-                <span className="stat-label">
-                  AUSTIN HOTSPOTS ({data?.cameras.length ?? 0})
-                </span>
-                <span className="mono text-muted xs">click to inspect</span>
-              </div>
-
-              <div className="map-side-list">
-                {loading && !data ? (
-                  <div className="empty-state">Loading intersections…</div>
-                ) : !data || data.cameras.length === 0 ? (
-                  <div className="empty-state">No sightings in selected window.</div>
-                ) : (
-                  data.cameras.map((cam) => (
-                    <button
-                      key={cam.cameraId}
-                      type="button"
-                      className="hotspot-row"
-                      onClick={() => focusCamera(cam)}
-                    >
-                      <div className="hotspot-thumb">
-                        {cam.latestCropUrl ? (
-                          <img src={cam.latestCropUrl} alt="" loading="lazy" />
-                        ) : (
-                          <span className="map-thumb-placeholder" aria-label="Hidden for privacy">
-                            <svg
-                              width="14"
-                              height="14"
-                              viewBox="0 0 24 24"
-                              fill="none"
-                              stroke="currentColor"
-                              strokeWidth="1.75"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                              aria-hidden="true"
-                            >
-                              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                            </svg>
-                          </span>
-                        )}
-                      </div>
-                      <div className="hotspot-info">
-                        <div className="loc-title">
-                          <span className="cam-chip">CAM {cam.cameraId}</span>
-                          <span className="hotspot-count mono">{cam.hitCount}×</span>
-                        </div>
-                        <div className="hotspot-loc">{cam.locationName}</div>
-                        <div className="mono text-muted xs">
-                          avg {vlmCompact} {formatPct(cam.avgVlm, 0)} · {formatRelative(cam.lastSeenAt)}
-                        </div>
-                      </div>
-                    </button>
-                  ))
-                )}
-              </div>
-            </>
-          )}
-        </aside>
       </div>
+
+      {/* Event Log Header & Filter Controls */}
+      <div className="panel event-log-panel">
+        <div className="event-log-head">
+          <div className="event-log-title-group">
+            <span className="section-title">Event Log</span>
+            {selectedCluster && (
+              <span className="sankey-period-pill mono">CAM {selectedCluster.cameraId}</span>
+            )}
+            {windowPillLabel && (
+              <span className="sankey-period-pill mono">{windowPillLabel}</span>
+            )}
+          </div>
+          <span className="result-count">{formatNumber(filteredPoints.length)} candidates</span>
+        </div>
+
+        <div className="event-log-filters">
+          <select
+            className="control-select"
+            value={selectedCamId ?? ''}
+            onChange={(e) => handleCameraSelect(e.target.value)}
+            aria-label="Filter by camera"
+          >
+            <option value="">Camera: All ({data?.cameras.length ?? 0})</option>
+            {(data?.cameras ?? []).map((cam) => (
+              <option key={cam.cameraId} value={cam.cameraId}>
+                CAM {cam.cameraId} ({cam.hitCount}×) · {cam.locationName}
+              </option>
+            ))}
+          </select>
+
+          <select
+            className="control-select"
+            value={sort}
+            onChange={(e) => setSort(e.target.value as MapSortKey)}
+            aria-label="Sort candidates"
+          >
+            <option value="newest">Sort: Newest</option>
+            <option value="embedding_desc">Sort: DINOv2 ↓</option>
+            <option value="heuristic_desc">Sort: Color ↓</option>
+            <option value="vlm_desc">Sort: {vlmShort} ↓</option>
+            <option value="yolo_desc">Sort: {detShort} ↓</option>
+          </select>
+
+          <input
+            type="search"
+            className="search-input"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            placeholder="Search ID, street, rationale…"
+            aria-label="Search candidates"
+          />
+        </div>
+      </div>
+
+      {/* Shared Event Log Table + Sticky Cascade Inspector */}
+      <EventLogView
+        items={pageItems}
+        total={filteredPoints.length}
+        offset={pageOffset}
+        pageSize={EVENT_PAGE_SIZE}
+        loading={loading && !data}
+        error={null}
+        timezone={timezone}
+        summary={summary}
+        activeDetail={activeDetail}
+        onSelectCandidate={(item) => setActiveDetail(item)}
+        onOffsetChange={setPageOffset}
+        onOpenCandidateLightbox={onOpenCandidateLightbox}
+      />
     </section>
   );
 }
