@@ -115,6 +115,8 @@ class StateStore:
             );
             CREATE INDEX IF NOT EXISTS idx_candidates_score ON candidates(heuristic_score DESC);
             CREATE INDEX IF NOT EXISTS idx_candidates_camera ON candidates(camera_id);
+            CREATE INDEX IF NOT EXISTS idx_candidates_frame ON candidates(frame_id);
+            CREATE INDEX IF NOT EXISTS idx_frames_captured ON frames(captured_at);
             """
         )
         self._conn.commit()
@@ -148,6 +150,12 @@ class StateStore:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_frames_retention_captured "
             "ON frames(retention_state, captured_at)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_frames_captured ON frames(captured_at)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_candidates_frame ON candidates(frame_id)"
         )
         self._conn.execute(
             "UPDATE candidates SET human_label = 'hard_negative' "
