@@ -642,6 +642,7 @@ def daemon_cmd(
     retention_every_cycles: int = typer.Option(3, "--retention-every-cycles", min=1),
     pipelined: bool = typer.Option(True, "--pipelined/--no-pipelined"),
     exemplar_dir: Path | None = typer.Option(None, "--exemplar-dir"),
+    data_floor_ts: float | None = typer.Option(None, "--data-floor-ts"),
     max_cycles: int = typer.Option(0, "--max-cycles", min=0),
 ) -> None:
     """Continuous worker loop for Spot GCE VMs with 24h local raw retention & graceful shutdown."""
@@ -706,6 +707,27 @@ def daemon_cmd(
 
     cycle_idx = 0
     with StateStore(settings.db_path) as store:
+        # 0. Optionally enforce hard data floor (deletes pre-cutoff frames/candidates/local files)
+        if data_floor_ts is not None:
+            prune_summary = store.prune_before(
+                data_floor_ts,
+                delete_local_files=True,
+                manifests_dir=settings.data_dir / "manifests",
+            )
+            console.print(
+                json.dumps(
+                    {"event": "startup_prune_before", "cutoff_ts": data_floor_ts, **prune_summary}
+                ),
+                soft_wrap=True,
+            )
+            if prune_summary["frames_deleted"] > 0 or prune_summary["candidates_deleted"] > 0:
+                upload_file_if_configured(
+                    settings.gcs_bucket,
+                    "state/state.db",
+                    settings.db_path,
+                    content_type="application/x-sqlite3",
+                )
+
         # 1. Pull latest human labels from GCS so state.db stays authoritative
         try:
             label_sync = sync_labels_from_gcs(settings.gcs_bucket, store)
@@ -1091,6 +1113,30 @@ def daemon_cmd(
                 content_type="application/x-sqlite3",
             )
             console.print(json.dumps({"event": "daemon_shutdown_flushed", "cycle": cycle_idx}))
+
+
+@app.command("prune-before")
+def prune_before_cmd(
+    cutoff_ts: float = typer.Option(..., "--cutoff-ts", min=0.0),
+    delete_local_files: bool = typer.Option(True, "--delete-local-files/--no-delete-local-files"),
+) -> None:
+    """Delete frames and candidates captured before cutoff_ts and reclaim SQLite disk space."""
+    settings = Settings()
+    settings.ensure_dirs()
+    with StateStore(settings.db_path) as store:
+        summary = store.prune_before(
+            cutoff_ts,
+            delete_local_files=delete_local_files,
+            manifests_dir=settings.data_dir / "manifests",
+        )
+        if summary["frames_deleted"] > 0 or summary["candidates_deleted"] > 0:
+            upload_file_if_configured(
+                settings.gcs_bucket,
+                "state/state.db",
+                settings.db_path,
+                content_type="application/x-sqlite3",
+            )
+    console.print_json(data={"cutoff_ts": cutoff_ts, **summary})
 
 
 if __name__ == "__main__":

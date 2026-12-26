@@ -88,3 +88,11 @@ gcloud builds submit \
 ```
 
 Configure via environment variables with the `TESLA_OSINT_` prefix (e.g., `TESLA_OSINT_GCS_BUCKET=tesla-osint-cctv-us-east1`, `TESLA_OSINT_GCP_REGION=us-east1`, `TESLA_OSINT_MAX_REQUESTS_PER_5MIN=750`, `TESLA_OSINT_MAX_RPS=2.0`).
+
+## License & Third-Party Notices
+
+- **Original code:** Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for full attributions and notices.
+- **City of Austin camera data & exemplars (`assets/exemplars/`):** Public Domain under the [City of Austin Open Data Terms of Use (`ranj-cccq`)](https://data.austintexas.gov/stories/s/ranj-cccq), not copyrighted by this repository, provided AS-IS, and not endorsed by the City of Austin or Tesla, Inc.
+- **Stage-1 detector (`ultralytics`, YOLO11n):** Optional `[detect]` dependency and default container image bundle **Ultralytics** under **GNU AGPL-3.0** (unless commercially licensed). Combined distributions and network services bundling `ultralytics` must satisfy AGPL-3.0 source-availability obligations.
+- **Stage-2 embeddings & CPU runtime:** `facebook/dinov2-small` and Intel OpenVINO are Apache-2.0.
+

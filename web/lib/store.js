@@ -21,6 +21,7 @@ const CACHE_DIR = process.env.TESLA_OSINT_WEB_CACHE || '/tmp/tesla-osint-web';
 const DB_LOCAL_PATH = path.join(CACHE_DIR, 'state.db');
 const SYNC_INTERVAL_MS = 60_000;
 const DEFAULT_STAGE2_MIN_EMBEDDING = 0.35;
+const DATA_FLOOR_TS = Number(process.env.TESLA_OSINT_DATA_FLOOR_TS || 1798175892);
 const LEGACY_LABEL_REMAP = {
   tesla_other: 'hard_negative',
   waymo: 'hard_negative',
@@ -249,7 +250,12 @@ async function syncAuxiliaryAssets() {
     }));
 
   const sortedManifests = manifestObjs
-    .filter((o) => o.name.endsWith('.json'))
+    .filter((o) => {
+      if (!o.name.endsWith('.json')) return false;
+      const m = path.basename(o.name).match(/^cycle_(\d+)\.json$/);
+      if (m && Number(m[1]) < DATA_FLOOR_TS) return false;
+      return true;
+    })
     .sort((a, b) => b.name.localeCompare(a.name));
   recentManifestMeta = sortedManifests.slice(0, 12).map((o) => ({
     name: o.name,
@@ -403,11 +409,24 @@ function buildHumanLabelMapCounts(conn) {
     seen.add(String(r.candidate_id));
     counts[lbl] = (counts[lbl] || 0) + 1;
   }
-  for (const [cid, rawLbl] of gcsHumanLabels.entries()) {
-    if (seen.has(cid)) continue;
-    const lbl = normalizeHumanLabel(rawLbl);
-    if (!lbl) continue;
-    counts[lbl] = (counts[lbl] || 0) + 1;
+  const missingIds = [];
+  for (const cid of gcsHumanLabels.keys()) {
+    if (!seen.has(cid)) missingIds.push(cid);
+  }
+  const chunkSize = 400;
+  for (let i = 0; i < missingIds.length; i += chunkSize) {
+    const chunk = missingIds.slice(i, i + chunkSize);
+    const existingRows = conn
+      .prepare(
+        `SELECT candidate_id FROM candidates WHERE candidate_id IN (${chunk.map(() => '?').join(',')})`
+      )
+      .all(...chunk);
+    for (const r of existingRows) {
+      const cid = String(r.candidate_id);
+      const lbl = normalizeHumanLabel(gcsHumanLabels.get(cid));
+      if (!lbl) continue;
+      counts[lbl] = (counts[lbl] || 0) + 1;
+    }
   }
   return counts;
 }
@@ -1495,6 +1514,8 @@ export function getAssets() {
     })),
     recentManifests: recentManifestMeta,
     latestManifest,
-    humanLabelCount: gcsHumanLabels.size,
+    humanLabelCount: db
+      ? Object.values(buildHumanLabelMapCounts(db)).reduce((a, b) => a + b, 0)
+      : 0,
   };
 }

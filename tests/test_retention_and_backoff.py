@@ -702,3 +702,104 @@ async def test_poll_once_evaluates_expires_just_in_time_and_sorts_by_ready_at(
         assert stats.skipped_unexpired == 0
         assert stats.saved == 2
 
+
+def test_prune_before_deletes_old_frames_candidates_and_files_only(tmp_path: Path) -> None:
+    from tesla_osint.storage import CameraState
+
+    settings = Settings(data_dir=tmp_path)
+    settings.ensure_dirs()
+    manifests_dir = tmp_path / "manifests"
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+
+    old_frame = settings.raw_dir / "old.jpg"
+    new_frame = settings.raw_dir / "new.jpg"
+    old_crop = settings.crops_dir / "old_c.jpg"
+    new_crop = settings.crops_dir / "new_c.jpg"
+    old_ctx = settings.context_dir / "old_ctx.jpg"
+    old_mf = manifests_dir / "cycle_1000.json"
+    new_mf = manifests_dir / "cycle_2000.json"
+    for p in (old_frame, new_frame, old_crop, new_crop, old_ctx, old_mf, new_mf):
+        p.write_bytes(b"data")
+
+    with StateStore(settings.db_path) as store:
+        store.upsert_camera_state(
+            CameraState(camera_id="cam_1", last_poll_at=1900.0, expires_at=2200.0)
+        )
+        store.register_placeholder("deadbeef")
+        store.insert_frame(
+            frame_id="f_old",
+            camera_id="cam_1",
+            captured_at=1000.0,
+            last_modified=None,
+            sha256="s_old",
+            width=640,
+            height=480,
+            mean_luma=120.0,
+            is_daytime=True,
+            local_path=str(old_frame),
+        )
+        store.insert_frame(
+            frame_id="f_new",
+            camera_id="cam_1",
+            captured_at=2000.0,
+            last_modified=None,
+            sha256="s_new",
+            width=640,
+            height=480,
+            mean_luma=120.0,
+            is_daytime=True,
+            local_path=str(new_frame),
+        )
+        store.insert_candidate(
+            candidate_id="c_old",
+            frame_id="f_old",
+            camera_id="cam_1",
+            bbox=[0, 0, 80, 80],
+            crop_width=80,
+            crop_height=80,
+            yolo_conf=0.9,
+            heuristic_score=0.5,
+            heuristic_details={},
+            crop_path=str(old_crop),
+            context_path=str(old_ctx),
+        )
+        store.insert_candidate(
+            candidate_id="c_new",
+            frame_id="f_new",
+            camera_id="cam_1",
+            bbox=[0, 0, 80, 80],
+            crop_width=80,
+            crop_height=80,
+            yolo_conf=0.9,
+            heuristic_score=0.5,
+            heuristic_details={},
+            crop_path=str(new_crop),
+        )
+
+        res1 = store.prune_before(1500.0, delete_local_files=True, manifests_dir=manifests_dir)
+        assert res1 == {
+            "frames_deleted": 1,
+            "candidates_deleted": 1,
+            "files_deleted": 3,
+            "manifests_deleted": 1,
+            "vacuumed": 1,
+        }
+        assert not old_frame.exists()
+        assert not old_crop.exists()
+        assert not old_ctx.exists()
+        assert not old_mf.exists()
+        assert new_frame.exists()
+        assert new_crop.exists()
+        assert new_mf.exists()
+        assert store.get_camera_state("cam_1").last_poll_at == 1900.0
+        assert store.count_placeholders() == 1
+        assert store.get_stats_summary()["frames"]["total"] == 1
+        assert store.get_stats_summary()["candidates_total"] == 1
+
+        # Second call must be a fast idempotent no-op without VACUUM
+        res2 = store.prune_before(1500.0, delete_local_files=True, manifests_dir=manifests_dir)
+        assert res2["frames_deleted"] == 0
+        assert res2["candidates_deleted"] == 0
+        assert res2["vacuumed"] == 0
+
+

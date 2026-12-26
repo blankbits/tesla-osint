@@ -633,6 +633,94 @@ class StateStore:
             "recent_hits": [dict(r) for r in hit_rows],
         }
 
+    def prune_before(
+        self,
+        cutoff_ts: float,
+        *,
+        delete_local_files: bool = True,
+        manifests_dir: Path | None = None,
+    ) -> dict[str, int]:
+        """Delete frames/candidates captured before cutoff_ts and reclaim disk space.
+
+        Preserves camera_state and known_placeholders so polling cadences and offline
+        backoffs continue undisturbed. Safe and fast to call idempotently on restart.
+        """
+        old_frames = self._conn.execute(
+            "SELECT frame_id, local_path FROM frames WHERE captured_at < ?",
+            (cutoff_ts,),
+        ).fetchall()
+        old_cands = self._conn.execute(
+            """
+            SELECT c.candidate_id, c.crop_path, c.context_path
+            FROM candidates c
+            JOIN frames f ON f.frame_id = c.frame_id
+            WHERE f.captured_at < ?
+            """,
+            (cutoff_ts,),
+        ).fetchall()
+
+        manifests_deleted = 0
+        if manifests_dir is not None and manifests_dir.exists():
+            for mf in manifests_dir.glob("cycle_*.json"):
+                stem_ts = mf.stem.removeprefix("cycle_")
+                try:
+                    if float(stem_ts) < cutoff_ts:
+                        mf.unlink(missing_ok=True)
+                        manifests_deleted += 1
+                except ValueError:
+                    continue
+
+        if not old_frames and not old_cands:
+            return {
+                "frames_deleted": 0,
+                "candidates_deleted": 0,
+                "files_deleted": 0,
+                "manifests_deleted": manifests_deleted,
+                "vacuumed": 0,
+            }
+
+        paths_to_unlink: list[Path] = []
+        if delete_local_files:
+            for r in old_frames:
+                lp = r["local_path"]
+                if lp:
+                    paths_to_unlink.append(Path(str(lp)))
+            for r in old_cands:
+                for col in ("crop_path", "context_path"):
+                    val = r[col]
+                    if val:
+                        paths_to_unlink.append(Path(str(val)))
+
+        cur_cands = self._conn.execute(
+            "DELETE FROM candidates WHERE frame_id IN (SELECT frame_id FROM frames WHERE captured_at < ?)",
+            (cutoff_ts,),
+        )
+        cur_frames = self._conn.execute(
+            "DELETE FROM frames WHERE captured_at < ?",
+            (cutoff_ts,),
+        )
+        self._conn.commit()
+
+        files_deleted = 0
+        for p in paths_to_unlink:
+            try:
+                if p.exists():
+                    p.unlink(missing_ok=True)
+                    files_deleted += 1
+            except OSError:
+                continue
+
+        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        self._conn.execute("VACUUM;")
+        return {
+            "frames_deleted": int(cur_frames.rowcount),
+            "candidates_deleted": int(cur_cands.rowcount),
+            "files_deleted": files_deleted,
+            "manifests_deleted": manifests_deleted,
+            "vacuumed": 1,
+        }
+
+
 
 _GCS_CLIENT_LOCK = threading.Lock()
 _GCS_CLIENT: Any = None

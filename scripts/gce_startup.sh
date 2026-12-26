@@ -60,4 +60,5 @@ docker run -d \
   --startup-verify-burst 150 \
   --max-verify 50 \
   --review-every-cycles 0 \
-  --retention-every-cycles 3
+  --retention-every-cycles 3 \
+  --data-floor-ts 1798175892

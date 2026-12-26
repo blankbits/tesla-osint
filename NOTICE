@@ -1,0 +1,61 @@
+tesla-osint
+Copyright 2026 blankbits
+
+This product includes software developed by blankbits
+(https://github.com/blankbits/tesla-osint), licensed under the
+Apache License, Version 2.0. See the LICENSE file for the full text.
+
+========================================================================
+City of Austin Open Data Attribution & Public Domain Notice
+========================================================================
+
+Traffic camera metadata, snapshots, and derivative plate-blurred
+few-shot exemplar images included in assets/exemplars/ are sourced from
+the City of Austin — Austin Transportation and Public Works Department:
+
+  - Traffic Cameras Dataset (b4k4-adkb):
+    https://data.austintexas.gov/Transportation-and-Mobility/Traffic-Cameras/b4k4-adkb
+  - Live Camera Image Feed:
+    https://cctv.austinmobility.io/image/{camera_id}.jpg
+  - City of Austin Open Data Terms of Use (ranj-cccq):
+    https://data.austintexas.gov/stories/s/ranj-cccq
+  - Upstream Publisher Repository:
+    https://github.com/cityofaustin/atd-cctv-images
+
+Under the City of Austin Open Data Terms of Use, City-created datasets
+and camera imagery are in the Public Domain and are not subject to
+copyright by this project. They are provided "AS IS" without warranty
+of any kind, express or implied, and the City of Austin retains the
+right to modify or discontinue any feed at any time.
+
+Use of this data does not imply endorsement, sponsorship, or
+affiliation with the City of Austin or Tesla, Inc.
+
+========================================================================
+Third-Party Software & Model Notices
+========================================================================
+
+1. Ultralytics YOLO11n (`ultralytics`) — GNU AGPL-3.0
+   The optional `[detect]` extra (pyproject.toml) and default pipeline
+   container image depend on Ultralytics (`ultralytics`,
+   https://github.com/ultralytics/ultralytics), which is licensed under
+   the GNU Affero General Public License v3.0 (AGPL-3.0) unless you
+   obtain a commercial license from Ultralytics.
+
+   While original source code in this repository is licensed under the
+   Apache License, Version 2.0 (which is one-way compatible with
+   AGPL-3.0), any combined distribution or network-accessible service
+   bundling `ultralytics` must comply with the AGPL-3.0 terms (including
+   making corresponding source code available to users interacting with
+   the service over a network). For this deployment, source code is
+   publicly available at https://github.com/blankbits/tesla-osint.
+
+2. Meta DINOv2 (`facebook/dinov2-small`) — Apache License 2.0
+   Stage-2 visual embeddings use the frozen `facebook/dinov2-small`
+   model (https://github.com/facebookresearch/dinov2), licensed under
+   the Apache License, Version 2.0.
+
+3. Intel OpenVINO — Apache License 2.0
+   CPU inference in the pipeline container image uses Intel OpenVINO
+   (https://github.com/openvinotoolkit/openvino), licensed under the
+   Apache License, Version 2.0.
