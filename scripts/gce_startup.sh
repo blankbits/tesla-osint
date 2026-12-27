@@ -61,4 +61,4 @@ docker run -d \
   --max-verify 50 \
   --review-every-cycles 0 \
   --retention-every-cycles 3 \
-  --data-floor-ts 1798175892
+  --data-floor-ts 1798178400

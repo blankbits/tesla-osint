@@ -21,7 +21,7 @@ const CACHE_DIR = process.env.TESLA_OSINT_WEB_CACHE || '/tmp/tesla-osint-web';
 const DB_LOCAL_PATH = path.join(CACHE_DIR, 'state.db');
 const SYNC_INTERVAL_MS = 60_000;
 const DEFAULT_STAGE2_MIN_EMBEDDING = 0.35;
-const DATA_FLOOR_TS = Number(process.env.TESLA_OSINT_DATA_FLOOR_TS || 1798175892);
+const DATA_FLOOR_TS = Number(process.env.TESLA_OSINT_DATA_FLOOR_TS || 1798178400);
 const LEGACY_LABEL_REMAP = {
   tesla_other: 'hard_negative',
   waymo: 'hard_negative',
