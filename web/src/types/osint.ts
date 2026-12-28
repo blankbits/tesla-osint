@@ -295,6 +295,19 @@ export interface AssetsPayload {
 
 export type TimelineGranularity = 'hour' | 'day' | 'week';
 
+export type BucketDataStatus = 'complete' | 'partial' | 'missing' | 'in_progress';
+
+export interface CoverageGap {
+  startSec: number;
+  endSec: number;
+  startIso: string;
+  endIso: string;
+  durationMin: number;
+  label: string;
+  category: string | null;
+  reason: string | null;
+}
+
 export interface TimelineBarBucket {
   startSec: number;
   endSec: number;
@@ -306,14 +319,24 @@ export interface TimelineBarBucket {
   truePositives: number;
   reviewCount: number;
   frames: number;
+  expectedSlots?: number;
+  observedSlots?: number;
+  coveragePct?: number;
+  missingMinutes?: number;
+  dataStatus?: BucketDataStatus;
+  ratePerObservedHour?: number | null;
+  gapReason?: string | null;
 }
 
 export interface TimelinePayload {
   granularity: TimelineGranularity;
   minSec: number | null;
   maxSec: number | null;
+  nowSec?: number;
   totalTruePositives: number;
   maxBucketCount: number;
+  totalMissingMinutes?: number;
+  gaps?: CoverageGap[];
   buckets: TimelineBarBucket[];
 }
 

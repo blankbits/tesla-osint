@@ -44,6 +44,7 @@ export function TopBar({
   let dateTimeText = '';
   let relText = '';
   let freshnessClass = 'is-fresh';
+  let statusPrefix = 'Updated:';
   let tooltip = 'Connecting to Austin camera feed…';
 
   if (lastUpdatedAt) {
@@ -57,8 +58,13 @@ export function TopBar({
         : `${formatTimestamp(lastUpdatedAt, timezone)} ${timezone}`;
     if (!Number.isNaN(parsedMs)) {
       const ageMin = (nowMs - parsedMs) / 60_000;
-      if (ageMin >= 30) freshnessClass = 'is-stale';
-      else if (ageMin >= 10) freshnessClass = 'is-delayed';
+      if (ageMin >= 30) {
+        freshnessClass = 'is-stale';
+        statusPrefix = '⊘ Feed paused · last';
+      } else if (ageMin >= 15) {
+        freshnessClass = 'is-delayed';
+        statusPrefix = '⚠ Feed delayed · last';
+      }
     }
     tooltip = `Latest Austin camera frame: ${formatTimestamp(lastUpdatedAt, timezone)} ${timezone} · Auto-refreshes every 60s`;
   }
@@ -66,7 +72,7 @@ export function TopBar({
   const renderUpdatedContent = () =>
     lastUpdatedAt ? (
       <>
-        <span className="top-updated-label">Updated:</span>{' '}
+        <span className="top-updated-label">{statusPrefix}</span>{' '}
         <span className="top-updated-time">{dateTimeText}</span>
         {relText && (
           <>

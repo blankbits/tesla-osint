@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "annotations": [
+    {
+      "id": "v1_0_upgrade",
+      "startIso": "2026-12-25T17:25:00Z",
+      "endIso": "2026-12-25T18:02:00Z",
+      "category": "maintenance",
+      "reason": "v1.0.0/v1.0.1 model upgrade & restart"
+    },
+    {
+      "id": "spot_preempt_20261226",
+      "startIso": "2026-12-26T19:51:00Z",
+      "endIso": "2026-12-26T20:06:00Z",
+      "category": "preemption",
+      "reason": "Spot VM preemption (auto-restarted)"
+    },
+    {
+      "id": "v1_1_prune_index_fix",
+      "startIso": "2026-12-26T20:46:00Z",
+      "endIso": "2026-12-26T23:07:00Z",
+      "category": "maintenance",
+      "reason": "v1.1.0/v1.1.1 data-floor prune & SQLite index fix"
+    },
+    {
+      "id": "v1_1_2_cutoff_restart",
+      "startIso": "2026-12-27T00:44:00Z",
+      "endIso": "2026-12-27T00:55:00Z",
+      "category": "maintenance",
+      "reason": "v1.1.2 Dec 25 midnight CT cutoff restart"
+    }
+  ]
+}

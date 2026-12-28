@@ -12,6 +12,8 @@ import {
 } from './gcs.js';
 import { isPublicCybercabCandidate } from './privacy.js';
 import {
+  SLOT_SEC,
+  annotateBucketsAndGaps,
   buildAustinBuckets,
   findBucketIndex,
   normalizeGranularity,
@@ -45,6 +47,10 @@ let dbGeneration = null;
 let catalogGeneration = null;
 /** @type {Map<string, any>} */
 let catalogMap = new Map();
+/** @type {string | null} */
+let gapAnnotationsGeneration = null;
+/** @type {Array<{ id: string; startSec: number; endSec: number; category: string | null; reason: string | null }>} */
+let gapAnnotations = [];
 /** @type {Map<string, string>} */
 let gcsHumanLabels = new Map();
 /** @type {Array<{ name: string; fileName: string; size: number; updated: string }>} */
@@ -199,6 +205,49 @@ async function syncCatalog() {
   catalogGeneration = remoteGen;
 }
 
+async function syncGapAnnotations() {
+  try {
+    const meta = await getObjectMeta('state/gap_annotations.json');
+    if (!meta) {
+      gapAnnotations = [];
+      gapAnnotationsGeneration = null;
+      return;
+    }
+    const remoteGen = String(meta.generation || '');
+    if (gapAnnotationsGeneration === remoteGen) return;
+    const buf = await downloadObjectBuffer('state/gap_annotations.json');
+    if (!buf) return;
+    const parsed = safeJsonParse(buf.toString('utf8'));
+    const list = Array.isArray(parsed) ? parsed : parsed?.annotations || [];
+    const next = [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const startMs = Date.parse(String(item.startIso || ''));
+      const endMs = Date.parse(String(item.endIso || ''));
+      const startSec = Number.isFinite(startMs)
+        ? Math.floor(startMs / 1000)
+        : Number(item.startSec);
+      const endSec = Number.isFinite(endMs)
+        ? Math.floor(endMs / 1000)
+        : Number(item.endSec);
+      if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) {
+        continue;
+      }
+      next.push({
+        id: String(item.id || `${startSec}_${endSec}`),
+        startSec,
+        endSec,
+        category: item.category ? String(item.category) : null,
+        reason: item.reason ? String(item.reason) : null,
+      });
+    }
+    gapAnnotations = next;
+    gapAnnotationsGeneration = remoteGen;
+  } catch (err) {
+    console.error('gap_annotations sync warning:', err?.message || err);
+  }
+}
+
 async function syncAuxiliaryAssets() {
   const [labelObjs, seedObjs, modelObjs, manifestObjs] = await Promise.all([
     listObjects('labels/', { maxTotal: 200 }),
@@ -290,6 +339,7 @@ export async function ensureFresh(force = false) {
       const dbChanged = await syncStateDb();
       await Promise.all([
         syncCatalog(),
+        syncGapAnnotations(),
         dbChanged || force || gcsHumanLabels.size === 0 ? syncAuxiliaryAssets() : Promise.resolve(),
       ]);
       lastSyncMs = Date.now();
@@ -664,15 +714,20 @@ export function getPipelineFlow(opts = {}) {
 export function getTimeline(granularityInput = 'hour') {
   const conn = getDb();
   const granularity = normalizeGranularity(granularityInput);
+  const nowSec = Math.floor(Date.now() / 1000);
   const bounds = conn
     .prepare('SELECT MIN(captured_at) AS min_ts, MAX(captured_at) AS max_ts FROM frames')
     .get();
   const minSec = bounds?.min_ts != null ? Number(bounds.min_ts) : null;
   const maxSec = bounds?.max_ts != null ? Number(bounds.max_ts) : null;
-  const buckets = buildAustinBuckets(minSec, maxSec, granularity);
+  const effectiveMaxSec =
+    minSec != null && maxSec != null && nowSec - maxSec > 900 ? nowSec : maxSec;
+  const buckets = buildAustinBuckets(minSec, effectiveMaxSec, granularity);
 
   let totalTruePositives = 0;
   let maxBucketCount = 0;
+  let gaps = [];
+  let totalMissingMinutes = 0;
 
   if (buckets.length > 0) {
     const hitRows = conn
@@ -697,13 +752,30 @@ export function getTimeline(granularityInput = 'hour') {
       }
     }
 
+    const slotCounts = new Map();
     const frameRows = conn
-      .prepare('SELECT CAST(captured_at / 3600 AS INTEGER) * 3600 AS h, COUNT(*) AS n FROM frames GROUP BY h')
+      .prepare(
+        `SELECT CAST(captured_at / ${SLOT_SEC} AS INTEGER) * ${SLOT_SEC} AS s, COUNT(*) AS n FROM frames GROUP BY s`
+      )
       .all();
     for (const r of frameRows) {
-      const idx = findBucketIndex(buckets, Number(r.h));
-      if (idx >= 0) buckets[idx].frames += Number(r.n || 0);
+      const slotSec = Number(r.s);
+      const count = Number(r.n || 0);
+      slotCounts.set(slotSec, count);
+      const idx = findBucketIndex(buckets, slotSec);
+      if (idx >= 0) buckets[idx].frames += count;
     }
+
+    const annotated = annotateBucketsAndGaps(
+      buckets,
+      slotCounts,
+      minSec,
+      nowSec,
+      granularity,
+      gapAnnotations
+    );
+    gaps = annotated.gaps;
+    totalMissingMinutes = annotated.totalMissingMinutes;
 
     for (const b of buckets) {
       if (b.truePositives > maxBucketCount) maxBucketCount = b.truePositives;
@@ -714,8 +786,11 @@ export function getTimeline(granularityInput = 'hour') {
     granularity,
     minSec,
     maxSec,
+    nowSec,
     totalTruePositives,
     maxBucketCount,
+    totalMissingMinutes,
+    gaps,
     buckets,
   };
 }

@@ -1,5 +1,7 @@
 const AUSTIN_TZ = 'America/Chicago';
 const MAX_HOURLY_BUCKETS = 720; // 30 days
+export const SLOT_SEC = 300; // 5-minute polling slot
+export const MIN_FRAMES_PER_SLOT = 50;
 
 const partsFormatter = new Intl.DateTimeFormat('en-US', {
   timeZone: AUSTIN_TZ,
@@ -152,6 +154,13 @@ export function buildAustinBuckets(minSec, maxSec, granularity) {
         truePositives: 0,
         reviewCount: 0,
         frames: 0,
+        expectedSlots: 0,
+        observedSlots: 0,
+        coveragePct: 1,
+        missingMinutes: 0,
+        dataStatus: 'complete',
+        ratePerObservedHour: null,
+        gapReason: null,
       });
     }
     return buckets;
@@ -179,6 +188,13 @@ export function buildAustinBuckets(minSec, maxSec, granularity) {
         truePositives: 0,
         reviewCount: 0,
         frames: 0,
+        expectedSlots: 0,
+        observedSlots: 0,
+        coveragePct: 1,
+        missingMinutes: 0,
+        dataStatus: 'complete',
+        ratePerObservedHour: null,
+        gapReason: null,
       });
       const curKey = `${cur.year}-${pad2(cur.month)}-${pad2(cur.day)}`;
       if (curKey >= endKey) break;
@@ -213,12 +229,175 @@ export function buildAustinBuckets(minSec, maxSec, granularity) {
       truePositives: 0,
       reviewCount: 0,
       frames: 0,
+      expectedSlots: 0,
+      observedSlots: 0,
+      coveragePct: 1,
+      missingMinutes: 0,
+      dataStatus: 'complete',
+      ratePerObservedHour: null,
+      gapReason: null,
     });
     const curKey = `${cur.year}-${pad2(cur.month)}-${pad2(cur.day)}`;
     if (curKey >= endKey) break;
     cur = next;
   }
   return buckets;
+}
+
+/**
+ * Format an outage window [startSec, endSec) in Austin CT.
+ * @param {number} startSec
+ * @param {number} endSec
+ * @returns {string}
+ */
+export function formatAustinGapLabel(startSec, endSec) {
+  const sParts = getAustinParts(startSec);
+  const eParts = getAustinParts(endSec);
+  const sMd = monthDayFormatter.format(new Date(startSec * 1000));
+  const eMd = monthDayFormatter.format(new Date(endSec * 1000));
+  const sHm = `${pad2(sParts.hour)}:${pad2(sParts.minute)}`;
+  const eHm = `${pad2(eParts.hour)}:${pad2(eParts.minute)}`;
+  if (sMd === eMd) {
+    return `${sMd} ${sHm}–${eHm} CT`;
+  }
+  return `${sMd} ${sHm} – ${eMd} ${eHm} CT`;
+}
+
+/**
+ * Populate per-bucket 5-minute slot coverage stats and contiguous outage gaps.
+ * @param {Array<any>} buckets
+ * @param {Map<number, number>} slotCounts
+ * @param {number | null} minSec
+ * @param {number} nowSec
+ * @param {'hour' | 'day' | 'week'} granularity
+ * @param {Array<{ startSec: number; endSec: number; category?: string | null; reason?: string | null }>} [annotations]
+ */
+export function annotateBucketsAndGaps(
+  buckets,
+  slotCounts,
+  minSec,
+  nowSec,
+  granularity,
+  annotations = []
+) {
+  const latestClosedSlotEnd = Math.floor(nowSec / SLOT_SEC) * SLOT_SEC;
+  const validAnnotations = Array.isArray(annotations)
+    ? annotations.filter(
+        (a) =>
+          a &&
+          Number.isFinite(Number(a.startSec)) &&
+          Number.isFinite(Number(a.endSec)) &&
+          Number(a.endSec) > Number(a.startSec)
+      )
+    : [];
+  const partialMinThreshold = granularity === 'hour' ? 10 : 15;
+
+  const matchReasons = (startSec, endSec) => {
+    const matched = validAnnotations.filter(
+      (a) => Number(a.startSec) < endSec && Number(a.endSec) > startSec
+    );
+    const seen = new Set();
+    const reasons = [];
+    for (const a of matched) {
+      const r = typeof a.reason === 'string' ? a.reason.trim() : '';
+      if (r && !seen.has(r)) {
+        seen.add(r);
+        reasons.push(r);
+      }
+    }
+    const category = matched.length > 0 ? matched[0].category || null : null;
+    return {
+      category,
+      reason: reasons.length > 0 ? reasons.join('; ') : null,
+    };
+  };
+
+  for (const b of buckets) {
+    const isCurrent = nowSec >= b.startSec && nowSec < b.endSec;
+    const effectiveEnd = Math.min(b.endSec, latestClosedSlotEnd);
+    let expectedSlots = 0;
+    let observedSlots = 0;
+
+    for (let s = b.startSec; s < effectiveEnd; s += SLOT_SEC) {
+      expectedSlots += 1;
+      if ((slotCounts.get(s) || 0) >= MIN_FRAMES_PER_SLOT) {
+        observedSlots += 1;
+      }
+    }
+    if (isCurrent && (slotCounts.get(latestClosedSlotEnd) || 0) >= MIN_FRAMES_PER_SLOT) {
+      expectedSlots += 1;
+      observedSlots += 1;
+    }
+
+    const missingSlots = Math.max(0, expectedSlots - observedSlots);
+    const missingMinutes = missingSlots * 5;
+    const coveragePct =
+      expectedSlots > 0 ? Number((observedSlots / expectedSlots).toFixed(4)) : 1;
+
+    let dataStatus = 'complete';
+    if (expectedSlots === 0) {
+      dataStatus = 'in_progress';
+    } else if (observedSlots === 0) {
+      dataStatus = isCurrent && expectedSlots < 3 ? 'in_progress' : 'missing';
+    } else if (missingMinutes >= partialMinThreshold) {
+      dataStatus = 'partial';
+    } else if (isCurrent) {
+      dataStatus = 'in_progress';
+    }
+
+    const ratePerObservedHour =
+      observedSlots > 0 ? Number((b.truePositives / (observedSlots / 12)).toFixed(2)) : null;
+
+    let gapReason = null;
+    if (dataStatus === 'missing' || dataStatus === 'partial') {
+      gapReason = matchReasons(b.startSec, b.endSec).reason;
+    }
+
+    b.expectedSlots = expectedSlots;
+    b.observedSlots = observedSlots;
+    b.coveragePct = coveragePct;
+    b.missingMinutes = missingMinutes;
+    b.dataStatus = dataStatus;
+    b.ratePerObservedHour = ratePerObservedHour;
+    b.gapReason = gapReason;
+  }
+
+  const gaps = [];
+  if (minSec != null && Number.isFinite(minSec)) {
+    const scanStart = Math.floor(minSec / SLOT_SEC) * SLOT_SEC;
+    let runStart = null;
+    const flushRun = (runEnd) => {
+      if (runStart === null) return;
+      const durationMin = Math.round((runEnd - runStart) / 60);
+      if (durationMin >= 10) {
+        const { category, reason } = matchReasons(runStart, runEnd);
+        gaps.push({
+          startSec: runStart,
+          endSec: runEnd,
+          startIso: new Date(runStart * 1000).toISOString(),
+          endIso: new Date(runEnd * 1000).toISOString(),
+          durationMin,
+          label: formatAustinGapLabel(runStart, runEnd),
+          category,
+          reason,
+        });
+      }
+      runStart = null;
+    };
+
+    for (let s = scanStart; s < latestClosedSlotEnd; s += SLOT_SEC) {
+      const covered = (slotCounts.get(s) || 0) >= MIN_FRAMES_PER_SLOT;
+      if (!covered) {
+        if (runStart === null) runStart = s;
+      } else {
+        flushRun(s);
+      }
+    }
+    flushRun(latestClosedSlotEnd);
+  }
+
+  const totalMissingMinutes = gaps.reduce((acc, g) => acc + g.durationMin, 0);
+  return { gaps, totalMissingMinutes };
 }
 
 /**

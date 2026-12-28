@@ -15,10 +15,21 @@ interface PipelineTimelineProps {
   onSelectionChange: (sel: TimeRangeSelection) => void;
 }
 
-const PLOT_H = 88;
-const PAD_T = 6;
-const PAD_B = 2;
-const INNER_H = PLOT_H - PAD_T - PAD_B;
+const PLOT_H = 96;
+const PAD_T = 8;
+const STRIP_GAP = 3;
+const STRIP_H = 4;
+const INNER_H = PLOT_H - PAD_T - STRIP_GAP - STRIP_H - 1;
+const STRIP_Y = PAD_T + INNER_H + STRIP_GAP;
+
+function formatDurationShort(minutes: number): string {
+  const m = Math.max(0, Math.round(minutes));
+  const h = Math.floor(m / 60);
+  const rem = m % 60;
+  if (h > 0 && rem > 0) return `${h}h ${rem}m`;
+  if (h > 0) return `${h}h`;
+  return `${m}m`;
+}
 
 const GRAN_OPTIONS: { key: TimelineGranularity; label: string; title: string }[] = [
   { key: 'hour', label: '1h', title: 'Hourly totals (Austin CT)' },
@@ -132,6 +143,51 @@ export function PipelineTimeline({
     }
     return sum;
   }, [buckets, safeSelection, data?.totalTruePositives]);
+
+  const windowCoverage = useMemo(() => {
+    const startIdx = safeSelection ? safeSelection.startIdx : 0;
+    const endIdx = safeSelection ? safeSelection.endIdx : buckets.length - 1;
+    let missingCount = 0;
+    let partialCount = 0;
+    let missingMinutes = 0;
+    let hasInProgress = false;
+
+    for (let i = startIdx; i <= endIdx && i < buckets.length; i += 1) {
+      const st = buckets[i].dataStatus ?? 'complete';
+      if (st === 'missing') {
+        missingCount += 1;
+        missingMinutes += buckets[i].missingMinutes ?? 0;
+      } else if (st === 'partial') {
+        partialCount += 1;
+        missingMinutes += buckets[i].missingMinutes ?? 0;
+      } else if (st === 'in_progress') {
+        hasInProgress = true;
+      }
+    }
+
+    const winStart = buckets[startIdx]?.startSec ?? null;
+    const winEnd = buckets[endIdx]?.endSec ?? null;
+    const overlappingGaps =
+      winStart !== null && winEnd !== null
+        ? (data?.gaps ?? []).filter((g) => g.startSec < winEnd && g.endSec > winStart)
+        : [];
+
+    const anyMissing = buckets.some((b) => b.dataStatus === 'missing');
+    const anyPartial = buckets.some((b) => b.dataStatus === 'partial');
+    const anyInProgress = buckets.some((b) => b.dataStatus === 'in_progress');
+
+    return {
+      missingCount,
+      partialCount,
+      missingMinutes,
+      hasInProgress,
+      overlappingGaps,
+      showLegend: anyMissing || anyPartial || anyInProgress,
+      anyMissing,
+      anyPartial,
+      anyInProgress,
+    };
+  }, [buckets, safeSelection, data?.gaps]);
 
   // Evenly sampled X-axis tick indices based on measured container width
   const tickIndices = useMemo(() => {
@@ -273,6 +329,78 @@ export function PipelineTimeline({
   const bandX = activeRange ? activeRange.startIdx * slotW : 0;
   const bandW = activeRange ? (activeRange.endIdx - activeRange.startIdx + 1) * slotW : 0;
 
+  const gapPillTooltip =
+    windowCoverage.overlappingGaps.length > 0
+      ? windowCoverage.overlappingGaps
+          .map(
+            (g) =>
+              `${g.label} (${formatDurationShort(g.durationMin)}): ${g.reason || 'Unscheduled ingestion gap'}`
+          )
+          .join('\n')
+      : `${formatDurationShort(windowCoverage.missingMinutes)} of missing or partial polling coverage in this view`;
+
+  const renderHoveredReadout = () => {
+    if (!hoveredBucket) return null;
+    const st = hoveredBucket.dataStatus ?? 'complete';
+    if (st === 'missing') {
+      return (
+        <>
+          <span className="text-secondary">{hoveredBucket.shortRangeLabel}</span>
+          {' · '}
+          <strong className="danger-text">⊘ No data</strong>
+          <span className="text-muted"> (0 frames)</span>
+          {hoveredBucket.gapReason && (
+            <span className="text-muted"> · {hoveredBucket.gapReason}</span>
+          )}
+        </>
+      );
+    }
+    if (st === 'partial') {
+      const pct = Math.round((hoveredBucket.coveragePct ?? 1) * 100);
+      const dur = formatDurationShort(hoveredBucket.missingMinutes ?? 0);
+      const showRate =
+        (granularity === 'day' || granularity === 'week') &&
+        hoveredBucket.ratePerObservedHour != null;
+      return (
+        <>
+          <span className="text-secondary">{hoveredBucket.shortRangeLabel}</span>
+          {' · '}
+          <strong className="good-text">{formatNumber(hoveredBucket.truePositives)}</strong>
+          {' true pos'}
+          <span className="amber-text">
+            {' · '}⚠ {pct}% cov (−{dur}
+            {showRate ? `, ${hoveredBucket.ratePerObservedHour!.toFixed(1)}/hr` : ''})
+          </span>
+          {hoveredBucket.gapReason && (
+            <span className="text-muted"> · {hoveredBucket.gapReason}</span>
+          )}
+        </>
+      );
+    }
+    if (st === 'in_progress') {
+      return (
+        <>
+          <span className="text-secondary">{hoveredBucket.shortRangeLabel}</span>
+          {' · '}
+          <strong className="good-text">{formatNumber(hoveredBucket.truePositives)}</strong>
+          {' true pos'}
+          <span className="text-muted">
+            {' · '}in progress ({formatNumber(hoveredBucket.frames)} frames)
+          </span>
+        </>
+      );
+    }
+    return (
+      <>
+        <span className="text-secondary">{hoveredBucket.shortRangeLabel}</span>
+        {' · '}
+        <strong className="good-text">{formatNumber(hoveredBucket.truePositives)}</strong>
+        {' true pos'}
+        <span className="text-muted"> · {formatNumber(hoveredBucket.frames)} frames</span>
+      </>
+    );
+  };
+
   return (
     <div className="panel timeline-panel" aria-label="True positives timeline filter">
       <div className="timeline-head">
@@ -292,16 +420,20 @@ export function PipelineTimeline({
               </button>
             </span>
           )}
+          {(windowCoverage.missingCount > 0 || windowCoverage.partialCount > 0) && (
+            <span
+              className={`timeline-gap-pill mono${windowCoverage.missingCount > 0 ? ' is-missing' : ' is-partial'}`}
+              title={gapPillTooltip}
+            >
+              {windowCoverage.missingCount > 0
+                ? `⊘ ${formatDurationShort(windowCoverage.missingMinutes)} missing`
+                : `⚠ ${formatDurationShort(windowCoverage.missingMinutes)} partial`}
+            </span>
+          )}
         </div>
         <span className="timeline-readout mono">
           {hoveredBucket ? (
-            <>
-              <span className="text-secondary">{hoveredBucket.shortRangeLabel}</span>
-              {' · '}
-              <strong className="good-text">{formatNumber(hoveredBucket.truePositives)}</strong>
-              {' true pos'}
-              <span className="text-muted"> · {formatNumber(hoveredBucket.frames)} frames</span>
-            </>
+            renderHoveredReadout()
           ) : loading && !data ? (
             'Loading timeline…'
           ) : (
@@ -437,6 +569,26 @@ export function PipelineTimeline({
                 onPointerCancel={cancelDrag}
                 onPointerLeave={handlePointerLeave}
               >
+                <defs>
+                  <pattern
+                    id="timeline-missing-hatch"
+                    width="6"
+                    height="6"
+                    patternUnits="userSpaceOnUse"
+                    patternTransform="rotate(45)"
+                  >
+                    <rect width="6" height="6" fill="rgba(220, 38, 38, 0.14)" />
+                    <line
+                      x1="0"
+                      y1="0"
+                      x2="0"
+                      y2="6"
+                      stroke="rgba(248, 113, 113, 0.42)"
+                      strokeWidth="1.5"
+                    />
+                  </pattern>
+                </defs>
+
                 {/* Horizontal gridlines */}
                 <line
                   x1={0}
@@ -518,13 +670,71 @@ export function PipelineTimeline({
                   </g>
                 )}
 
-                {/* Bars */}
+                {/* Bars & coverage strip */}
                 {buckets.map((b, i) => {
                   const x = i * slotW + (slotW - barW) / 2;
                   const isSelected =
                     activeRange === null ||
                     (i >= activeRange.startIdx && i <= activeRange.endIdx);
                   const isHovered = hoveredIdx === i;
+                  const st = b.dataStatus ?? 'complete';
+                  const pct = Math.round((b.coveragePct ?? 1) * 100);
+                  const missDur = formatDurationShort(b.missingMinutes ?? 0);
+                  const rateSuffix =
+                    (granularity === 'day' || granularity === 'week') &&
+                    b.ratePerObservedHour != null
+                      ? `, ${b.ratePerObservedHour.toFixed(1)}/hr active`
+                      : '';
+                  const titleText =
+                    st === 'missing'
+                      ? `${b.shortRangeLabel}: ⊘ No data (0 frames)${b.gapReason ? ` — ${b.gapReason}` : ''}`
+                      : st === 'partial'
+                        ? `${b.shortRangeLabel}: ${b.truePositives} true positives (${b.frames} frames) · ⚠ ${pct}% coverage (−${missDur}${rateSuffix})${b.gapReason ? ` — ${b.gapReason}` : ''}`
+                        : st === 'in_progress'
+                          ? `${b.shortRangeLabel}: ${b.truePositives} true positives (${b.frames} frames) · In progress`
+                          : `${b.shortRangeLabel}: ${b.truePositives} true positives (${b.frames} frames)`;
+
+                  if (st === 'missing') {
+                    const marker = slotW >= 14 ? '⊘' : slotW >= 8 ? '!' : '';
+                    return (
+                      <g key={b.startSec} opacity={isSelected ? 1 : 0.45}>
+                        <title>{titleText}</title>
+                        <rect
+                          x={x}
+                          y={PAD_T}
+                          width={barW}
+                          height={INNER_H}
+                          rx={barW >= 6 ? 2 : 0.5}
+                          fill="url(#timeline-missing-hatch)"
+                          stroke={isHovered ? '#f87171' : 'rgba(248, 113, 113, 0.5)'}
+                          strokeWidth={isHovered ? '1.1' : '0.75'}
+                        />
+                        {marker && (
+                          <text
+                            x={x + barW / 2}
+                            y={PAD_T + INNER_H / 2 + 3.5}
+                            textAnchor="middle"
+                            fontSize={slotW >= 14 ? '10' : '9'}
+                            fontWeight="700"
+                            fill="#f87171"
+                            pointerEvents="none"
+                          >
+                            {marker}
+                          </text>
+                        )}
+                        <rect
+                          x={x}
+                          y={STRIP_Y}
+                          width={barW}
+                          height={STRIP_H}
+                          rx="1"
+                          fill="#dc2626"
+                          pointerEvents="none"
+                        />
+                      </g>
+                    );
+                  }
+
                   const h =
                     b.truePositives > 0
                       ? Math.max(3, (b.truePositives / maxVal) * INNER_H)
@@ -541,18 +751,66 @@ export function PipelineTimeline({
                           ? '#10b981'
                           : 'rgba(148, 163, 184, 0.24)';
 
+                  const diamondY = Math.max(3, y - 4);
+                  const cx = x + barW / 2;
+
                   return (
-                    <rect
-                      key={b.startSec}
-                      x={x}
-                      y={y}
-                      width={barW}
-                      height={h}
-                      rx={barW >= 6 ? 2 : 0.5}
-                      fill={fill}
-                    >
-                      <title>{`${b.shortRangeLabel}: ${b.truePositives} true positives (${b.frames} frames)`}</title>
-                    </rect>
+                    <g key={b.startSec}>
+                      <title>{titleText}</title>
+                      <rect
+                        x={x}
+                        y={y}
+                        width={barW}
+                        height={h}
+                        rx={barW >= 6 ? 2 : 0.5}
+                        fill={fill}
+                        opacity={st === 'in_progress' ? 0.82 : 1}
+                      />
+                      {st === 'partial' && (
+                        <>
+                          {slotW >= 8 ? (
+                            <polygon
+                              points={`${cx},${diamondY - 2.6} ${cx + 2.6},${diamondY} ${cx},${diamondY + 2.6} ${cx - 2.6},${diamondY}`}
+                              fill="#f59e0b"
+                              opacity={isSelected ? 1 : 0.45}
+                              pointerEvents="none"
+                            />
+                          ) : (
+                            <rect
+                              x={x}
+                              y={y}
+                              width={barW}
+                              height="2"
+                              fill="#f59e0b"
+                              opacity={isSelected ? 1 : 0.45}
+                              pointerEvents="none"
+                            />
+                          )}
+                          <rect
+                            x={x}
+                            y={STRIP_Y}
+                            width={barW}
+                            height={STRIP_H}
+                            rx="1"
+                            fill="#f59e0b"
+                            opacity={isSelected ? 0.95 : 0.4}
+                            pointerEvents="none"
+                          />
+                        </>
+                      )}
+                      {st === 'in_progress' && (
+                        <line
+                          x1={x}
+                          y1={STRIP_Y + STRIP_H / 2}
+                          x2={x + barW}
+                          y2={STRIP_Y + STRIP_H / 2}
+                          stroke="#64748b"
+                          strokeWidth="1.5"
+                          strokeDasharray="2 2"
+                          pointerEvents="none"
+                        />
+                      )}
+                    </g>
                   );
                 })}
 
@@ -599,6 +857,29 @@ export function PipelineTimeline({
                 );
               })}
             </div>
+
+            {windowCoverage.showLegend && (
+              <div className="timeline-legend mono" aria-label="Coverage legend">
+                {windowCoverage.anyMissing && (
+                  <span className="timeline-legend-item">
+                    <span className="timeline-swatch swatch-missing" aria-hidden="true" />
+                    <span>⊘ No data</span>
+                  </span>
+                )}
+                {windowCoverage.anyPartial && (
+                  <span className="timeline-legend-item">
+                    <span className="timeline-swatch swatch-partial" aria-hidden="true" />
+                    <span>⚠ Partial coverage</span>
+                  </span>
+                )}
+                {windowCoverage.anyInProgress && (
+                  <span className="timeline-legend-item">
+                    <span className="timeline-swatch swatch-progress" aria-hidden="true" />
+                    <span>In progress</span>
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
