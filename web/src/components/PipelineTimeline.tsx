@@ -145,49 +145,17 @@ export function PipelineTimeline({
   }, [buckets, safeSelection, data?.totalTruePositives]);
 
   const windowCoverage = useMemo(() => {
-    const startIdx = safeSelection ? safeSelection.startIdx : 0;
-    const endIdx = safeSelection ? safeSelection.endIdx : buckets.length - 1;
-    let missingCount = 0;
-    let partialCount = 0;
-    let missingMinutes = 0;
-    let hasInProgress = false;
-
-    for (let i = startIdx; i <= endIdx && i < buckets.length; i += 1) {
-      const st = buckets[i].dataStatus ?? 'complete';
-      if (st === 'missing') {
-        missingCount += 1;
-        missingMinutes += buckets[i].missingMinutes ?? 0;
-      } else if (st === 'partial') {
-        partialCount += 1;
-        missingMinutes += buckets[i].missingMinutes ?? 0;
-      } else if (st === 'in_progress') {
-        hasInProgress = true;
-      }
-    }
-
-    const winStart = buckets[startIdx]?.startSec ?? null;
-    const winEnd = buckets[endIdx]?.endSec ?? null;
-    const overlappingGaps =
-      winStart !== null && winEnd !== null
-        ? (data?.gaps ?? []).filter((g) => g.startSec < winEnd && g.endSec > winStart)
-        : [];
-
     const anyMissing = buckets.some((b) => b.dataStatus === 'missing');
     const anyPartial = buckets.some((b) => b.dataStatus === 'partial');
     const anyInProgress = buckets.some((b) => b.dataStatus === 'in_progress');
 
     return {
-      missingCount,
-      partialCount,
-      missingMinutes,
-      hasInProgress,
-      overlappingGaps,
       showLegend: anyMissing || anyPartial || anyInProgress,
       anyMissing,
       anyPartial,
       anyInProgress,
     };
-  }, [buckets, safeSelection, data?.gaps]);
+  }, [buckets]);
 
   // Evenly sampled X-axis tick indices based on measured container width
   const tickIndices = useMemo(() => {
@@ -329,16 +297,6 @@ export function PipelineTimeline({
   const bandX = activeRange ? activeRange.startIdx * slotW : 0;
   const bandW = activeRange ? (activeRange.endIdx - activeRange.startIdx + 1) * slotW : 0;
 
-  const gapPillTooltip =
-    windowCoverage.overlappingGaps.length > 0
-      ? windowCoverage.overlappingGaps
-          .map(
-            (g) =>
-              `${g.label} (${formatDurationShort(g.durationMin)}): ${g.reason || 'Unscheduled ingestion gap'}`
-          )
-          .join('\n')
-      : `${formatDurationShort(windowCoverage.missingMinutes)} of missing or partial polling coverage in this view`;
-
   const renderHoveredReadout = () => {
     if (!hoveredBucket) return null;
     const st = hoveredBucket.dataStatus ?? 'complete';
@@ -418,16 +376,6 @@ export function PipelineTimeline({
               >
                 ×
               </button>
-            </span>
-          )}
-          {(windowCoverage.missingCount > 0 || windowCoverage.partialCount > 0) && (
-            <span
-              className={`timeline-gap-pill mono${windowCoverage.missingCount > 0 ? ' is-missing' : ' is-partial'}`}
-              title={gapPillTooltip}
-            >
-              {windowCoverage.missingCount > 0
-                ? `⊘ ${formatDurationShort(windowCoverage.missingMinutes)} missing`
-                : `⚠ ${formatDurationShort(windowCoverage.missingMinutes)} partial`}
             </span>
           )}
         </div>
